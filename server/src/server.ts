@@ -21,6 +21,7 @@ import { MediaDevices } from "./lib/mediaDevices";
 import { SyncObject } from "./lib/SyncServer/syncObject";
 import { parseSettings } from "./lib/parseSettings";
 import { PresetManager } from "./lib/presets";
+import { RawPanelManager } from "./lib/rawPanel/rawPanelManager";
 
 
 
@@ -59,7 +60,7 @@ let mdns = new MdnsService(settings);
 try{
     if(settings.hasOwnProperty("disabledModules") && settings.disabledModules.hasOwnProperty("core")){
         uiConfig.disabledModules.core = settings.disabledModules.core;
-        settings.core.forEach((m)=>{
+        settings.disabledModules.core.forEach((m)=>{
             let name = ""+m;
             modDisabled.push(name);
         });
@@ -123,10 +124,45 @@ server.addSyncObject("nmosConnectionState","global",nmosConnector.syncConnection
 server.addSyncObject("crosspoint","global",crosspoint.syncCrosspoint);
 
 server.addSyncObject("presets","global",presetManager.syncPresets);
+server.addSyncObject("presetStatus","global",presetManager.syncPresetStatus);
+
+// Keep preset tally ("which presets match the live routing") up to date.
+crosspoint.onStateChange((state)=>presetManager.updateStatus(state));
+
+/**
+ * Recall a preset. Shared by the UI route and control panels.
+ * By default only destinations that actually change are PATCHed (force=true re-asserts all).
+ */
+function recallPreset(id:string, force:boolean=false):Promise<any>{
+    return new Promise((resolve, reject) => {
+        let resolved = presetManager.resolve(id, crosspoint.crosspointState, !force);
+        if(resolved.presetName == null){
+            reject({message:resolved.warnings.join(" ")});
+            return;
+        }
+        if(resolved.multiple.length === 0){
+            if(resolved.unchanged > 0){
+                presetManager.markRecalled(id);
+                resolve({message:200, data:{connections:[], unchanged:resolved.unchanged}, warnings:resolved.warnings});
+                return;
+            }
+            reject({message:"Preset \""+resolved.presetName+"\" has no connections that still resolve against the current crosspoint state."});
+            return;
+        }
+        crosspoint
+            .makeConnection({multiple: resolved.multiple, preview:false})
+            .then((data:any) => {
+                presetManager.markRecalled(id);
+                data.unchanged = resolved.unchanged;
+                resolve({message:200, data:data, warnings:resolved.warnings});
+            })
+            .catch((m) => reject(m));
+    });
+}
 
 
 let topology = null;
-if(modDisabled.includes["topology"]){
+if(modDisabled.includes("topology")){
     SyncLog.info("server", "disabling module topology");
 }else{
     topology = new Topology();
@@ -244,30 +280,104 @@ server.addRoute("POST", "presetSave","global", (client: WebsocketClient, query:s
             resolve({message:200, data:preset});
         }catch(e){
             SyncLog.log("error", "Presets", "presetSave failed: " + e.message, e);
-            reject(e.message);
+            reject({message:e.message});
         }
     });
 });
 
-// postData for presetRecall: { id: string }
+// postData for presetRecall: { id: string, force?: boolean }
 // Applies whatever part of the preset still resolves against the live crosspoint state,
 // and always reports back which parts (if any) could not be applied instead of failing
 // silently or partially applying with no indication to the operator.
+// Note: the websocket response only carries `data`, so warnings are folded into it.
 server.addRoute("POST", "presetRecall","global", (client: WebsocketClient, query:string[], postData: any) => {
+    return recallPreset(postData.id, postData.force === true).then((r)=>{
+        r.data.warnings = r.warnings || [];
+        return r;
+    });
+});
+
+// postData: { id } -> { presetName, entries:[{destinationLabel, fromLabel, toLabel, status}] }
+server.addRoute("POST", "presetDiff","global", (client: WebsocketClient, query:string[], postData: any) => {
     return new Promise((resolve, reject) => {
-        let resolved = presetManager.resolve(postData.id, crosspoint.crosspointState);
-        if(resolved.presetName == null){
-            reject(resolved.warnings.join(" "));
-            return;
+        let d = presetManager.diff(postData.id, crosspoint.crosspointState);
+        if(d){
+            resolve({message:200, data:d});
+        }else{
+            reject({message:"Preset not found"});
         }
-        if(resolved.multiple.length === 0){
-            reject("Preset \""+resolved.presetName+"\" has no connections that still resolve against the current crosspoint state.");
-            return;
+    });
+});
+
+server.addRoute("POST", "presetDuplicate","global", (client: WebsocketClient, query:string[], postData: any) => {
+    return new Promise((resolve, reject) => {
+        try{
+            resolve({message:200, data:presetManager.duplicate(postData.id, postData.name)});
+        }catch(e){
+            reject({message:e.message});
         }
-        crosspoint
-            .makeConnection({multiple: resolved.multiple, preview:false})
-            .then((data) => resolve({message:200, data:data, warnings:resolved.warnings}))
-            .catch((m) => reject(m));
+    });
+});
+
+server.addRoute("GET", "presetExport","global", (client: WebsocketClient, query:string[]) => {
+    return Promise.resolve({message:200, data:presetManager.exportAll()});
+});
+
+// postData: { data: <export object or array>, mode?: "merge" | "replace" }
+server.addRoute("POST", "presetImport","global", (client: WebsocketClient, query:string[], postData: any) => {
+    return new Promise((resolve, reject) => {
+        try{
+            let mode: "replace" | "merge" = postData.mode === "replace" ? "replace" : "merge";
+            resolve({message:200, data:presetManager.import(postData.data, mode)});
+        }catch(e){
+            reject({message:e.message});
+        }
+    });
+});
+
+// SKAARHOJ Raw Panel control panels
+const rawPanels = new RawPanelManager({
+    getState: () => crosspoint.crosspointState,
+    route: (source, destination, types) =>
+        crosspoint.makeConnection({
+            multiple: [{ source, destination }],
+            types: types,
+            preview: false,
+            skipUnchanged: true,
+        }),
+    recallPreset: (id) => recallPreset(id),
+    getPresetName: (id) => {
+        let p = presetManager.get(id);
+        return p ? p.name : null;
+    },
+    getActivePresets: () => presetManager.getStatus().active,
+    log: (level, text) => SyncLog.log(level, "RawPanel", text, null),
+});
+server.addSyncObject("rawPanels","global",rawPanels.syncRawPanels);
+crosspoint.onStateChange(()=>rawPanels.stateChanged());
+presetManager.onStatusChange(()=>rawPanels.stateChanged());
+presetManager.onListChange(()=>rawPanels.stateChanged());   // renamed / deleted presets change panel labels
+
+// postData: { listenPort, panels:[...] } - replaces the whole Raw Panel configuration
+server.addRoute("POST", "rawPanelSave","global", (client: WebsocketClient, query:string[], postData: any) => {
+    return new Promise((resolve, reject) => {
+        try{
+            resolve({message:200, data:rawPanels.saveConfig(postData)});
+        }catch(e){
+            reject({message:e.message});
+        }
+    });
+});
+
+// postData: { id } - blink every mapped button of a panel for 3 s
+server.addRoute("POST", "rawPanelIdentify","global", (client: WebsocketClient, query:string[], postData: any) => {
+    return new Promise((resolve, reject) => {
+        try{
+            rawPanels.identify(postData.id);
+            resolve({message:200});
+        }catch(e){
+            reject({message:e.message});
+        }
     });
 });
 
@@ -277,7 +387,7 @@ server.addRoute("POST", "presetRename","global", (client: WebsocketClient, query
             presetManager.rename(postData.id, postData.name);
             resolve({message:200});
         }catch(e){
-            reject(e.message);
+            reject({message:e.message});
         }
     });
 });

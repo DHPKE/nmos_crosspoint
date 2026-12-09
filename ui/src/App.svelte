@@ -8,7 +8,7 @@
   import ServerConnector from "./lib/ServerConnector/ServerConnectorService";
   import OverlayMenuService from "./lib/OverlayMenu/OverlayMenuService";
 
-  import { Icon, Squares2x2, Share, ListBullet, WrenchScrewdriver, ServerStack, LockOpen, LockClosed  } from "svelte-hero-icons";
+  import { Icon, Squares2x2, Share, ListBullet, WrenchScrewdriver, ServerStack, LockOpen, LockClosed, AdjustmentsHorizontal  } from "svelte-hero-icons";
 
 
   import Crosspoint from './routes/crosspoint.svelte';
@@ -21,6 +21,7 @@
   import Devices from './routes/devices.svelte';
   import Matroxcip from './routes/mediadevices/matroxcip.svelte';
   import Riedelembrionix from './routes/mediadevices/riedelembrionix.svelte';
+  import Panels from './routes/panels.svelte';
     import OverlayMenu from "./lib/OverlayMenu/OverlayMenu.svelte";
     import ServerConnectorOverlay from "./lib/ServerConnector/ServerConnectorOverlay.svelte";
     import type { Subject } from "rxjs";
@@ -35,6 +36,7 @@
         
         {label:"Topology", icon:Share, link:"/topology"},
         {label:"Devices", icon:ServerStack, link:"/mediadevices"},
+        {label:"Panels", icon:AdjustmentsHorizontal, link:"/panels"},
 
         {label:"Setup",  icon:WrenchScrewdriver, link:"/setup"},
     ];
@@ -196,6 +198,7 @@
 
 
     <Route path="/setup" component={Setup}/>
+    <Route path="/panels" component={Panels}/>
 
     <Route><h2>404 : Not found</h2></Route>
 

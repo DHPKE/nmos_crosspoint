@@ -14,6 +14,41 @@ const crypto = require('crypto');
 const fs = require("fs");
 const md5 = data => crypto.createHash('md5').update(data).digest("hex")
 
+/** Single character flow type codes used in crosspoint addresses ("3.v2", "12.a1", ...). */
+export const FLOW_TYPE_TO_CHAR: { [key: string]: string } = {
+    video: "v",
+    audio: "a",
+    data: "d",
+    audiochannel: "c",
+    websocket: "w",
+    mqtt: "m",
+    unknown: "u",
+};
+export const FLOW_TYPE_FROM_CHAR: { [key: string]: string } = Object.fromEntries(
+    Object.entries(FLOW_TYPE_TO_CHAR).map(([k, v]) => [v, k])
+);
+
+/** Promise.allSettled with a bounded number of tasks in flight. Results keep input order. */
+export async function mapLimit<T, R>(items:T[], limit:number, fn:(item:T)=>Promise<R>):Promise<PromiseSettledResult<R>[]>{
+    let results:PromiseSettledResult<R>[] = new Array(items.length);
+    let next = 0;
+    let workers = [];
+    for(let w = 0; w < Math.min(limit, items.length); w++){
+        workers.push((async()=>{
+            while(next < items.length){
+                let i = next++;
+                try{
+                    results[i] = {status:"fulfilled", value: await fn(items[i])};
+                }catch(e){
+                    results[i] = {status:"rejected", reason:e};
+                }
+            }
+        })());
+    }
+    await Promise.all(workers);
+    return results;
+}
+
  export class CrosspointAbstraction {
     public static instance: CrosspointAbstraction | null;
 
@@ -60,6 +95,12 @@ const md5 = data => crypto.createHash('md5').update(data).digest("hex")
     }
 
     nmosState : any = null;
+
+    // In-process consumers (presets tally, control panels) that want every new crosspoint state.
+    private stateListeners: ((state:CrosspointState)=>void)[] = [];
+    onStateChange(listener:(state:CrosspointState)=>void){
+        this.stateListeners.push(listener);
+    }
 
     getFlowInfo(flowId:string){
         try{
@@ -135,321 +176,276 @@ const md5 = data => crypto.createHash('md5').update(data).digest("hex")
         });
     }
 
-    makeConnection(data:any){
-        return new Promise(async(resolve, reject) => {
-
-            let preview = true;
-            let prepare = false;
-            let list = [];
-            if(data.hasOwnProperty("multiple")){
-                list = data.multiple;
-            }else{
-                if(data.hasOwnProperty("source") && data.hasOwnProperty('destination')){
-                    list = [{source:data.source+"", destination:data.destination+""}]
-                }
-            }
-
-            if(data.hasOwnProperty("preview") && data.preview === false){
-                preview = false;
-            }
-            if(data.hasOwnProperty("prepare") && data.prepare === true){
-                prepare = true;
-                preview = false;
-            }
-
-
-            let connections = [];
-
-
-            list.forEach((c)=>{
-                let source = c.source+""
-                let destination = c.destination+""
-                let disconnect = false
-                if(source == "" || source =="__disconnect"){
-                    // Disconnect
-                    disconnect = true
-                }
-
-                let srcFlows:any[] = [];
-                let dstFlows:any[] = [];
-
-                // Select all source Flows
-                let sourceDevice = null;
-                let sourceDeviceOnly = false;
-                let sourceFlowType = "";
-                let sourceFlow = null;
-                let sourceParts = source.split(".");
-                let srcDev = null
-                sourceDevice = sourceParts[0]
-                if(sourceParts.length == 2){
-                    sourceFlow = sourceParts[1].slice(1);
-                    switch(sourceParts[1][0]){
-                        case "v":
-                            sourceFlowType = "video"
-                            break;
-                        case "a":
-                            sourceFlowType = "audio"
-                            break;
-                        case "d":
-                            sourceFlowType = "data"
-                            break;
-                        default:
-                            sourceFlowType = "unknown"
-                    }
-                }else{
-                    sourceDeviceOnly = true;
-                }
-
-                for(let dev of this.crosspointState.devices){
-                    if(dev.num == sourceDevice){
-                        srcDev = dev;
-                        for(let type in dev.senders){
-                            if(type == sourceFlowType || sourceDeviceOnly){
-                                for(let flow of dev.senders[type]){
-                                    if(flow.num == sourceFlow || sourceDeviceOnly){
-                                        srcFlows.push(flow);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-
-                // Select all destination Flows
-                let destinationDevice = null;
-                let destinationDeviceOnly = false;
-                let destinationFlowType = "";
-                let destinationFlow = null;
-                let destinationParts = destination.split(".");
-                let dstDev = null;
-                destinationDevice = destinationParts[0]
-                if(destinationParts.length == 2){
-                    destinationFlow = destinationParts[1].slice(1);
-                    switch(destinationParts[1][0]){
-                        case "v":
-                            destinationFlowType = "video"
-                            break;
-                        case "a":
-                            destinationFlowType = "audio"
-                            break;
-                        case "d":
-                            destinationFlowType = "data"
-                            break;
-                        default:
-                            destinationFlowType = "unknown"
-                    }
-                }else{
-                    destinationDeviceOnly = true;
-                }
-
-                for(let dev of this.crosspointState.devices){
-                    if(dev.num == destinationDevice){
-
-                        dstDev = dev;
-                        for(let type in dev.receivers){
-                            if(type == destinationFlowType || destinationDeviceOnly){
-                                for(let flow of dev.receivers[type]){
-                                    if(flow.num == destinationFlow || destinationDeviceOnly){
-                                        dstFlows.push(flow);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-
-                //console.log("Sources:", srcFlows)
-                //console.log("Destiantions:", dstFlows)
-                if((srcFlows.length > 0 || disconnect) && dstFlows.length > 0){
-                    
-                        // Connection Matcher
-
-                        // For Each dstFlow
-                        //      find suitable SrcFlow
-                        //      Type
-                        //      Capabilities
-                        //      Lowest NUM
-
-                        let usedSources = [];
-
-                        for(let dstFlow of dstFlows){
-                            let connection = {src:null,srcDev:srcDev, dst:dstFlow,dstDev:dstDev}
-
-                            if(disconnect){
-                                // src : null
-                            }else{
-                                for(let srcFlow of srcFlows){
-                                    // TODO websocket/mqtt flwos interop
-                                    let connect = false;
-                                    if(dstFlow.type == "audio" && srcFlow.type == "audio"){
-                                        // TODO check for capabilities
-                                        connect = true;
-                                    }else if(dstFlow.type == "video" && srcFlow.type == "video"){
-                                        // TODO check for capabilities
-                                        connect = true;
-                                    }else if(dstFlow.type == "data"){
-                                        if(srcFlow.type == "data"){
-                                            // TODO check for capabilities
-                                            connect = true;
-                                        }
-                                    }else{
-                                        if(dstFlow.type == srcFlow.type){
-                                            connect = true;
-                                        }
-                                    }
-
-                                    if(connect && !usedSources.includes(srcFlow.id)){
-                                        if(connection.src == null){
-                                            connection.src = srcFlow;
-                                            usedSources.push(srcFlow.id);
-                                        }else if(connection.src.num > srcFlow.num){
-                                            usedSources = usedSources.filter((s)=>{
-                                                if(s.id == connection.src.id){
-                                                    return false;
-                                                }else{
-                                                    return true;
-                                                }
-                                            })
-                                            connection.src = srcFlow;
-                                        }
-                                    }
-                                
-                            }
-                            }
- 
-                            connections.push(connection);
-                        }
-                }
-
-            });
-
-
-
-            if(preview){
-                let connectionPreviews = [];
-                connections.forEach((c)=>{
-                    connectionPreviews.push({src:(c.src?c.src.id:null),dst:c.dst.id, status:"preview"});
-                });
-                resolve({connections:connectionPreviews});
-            }else if(prepare){
-                let connectionPreviews = [];
-                connections.forEach((c)=>{
-                    connectionPreviews.push({src:c.src,dst:c.dst,srcDev:(c.src ? c.srcDev : null), dstDev:c.dstDev, status:"prepare"});
-                });
-                resolve({connections:connectionPreviews});
-            }else{
-                let connectionPromises = [];
-                let disconnectPromises = [];
-                let connectionResponses = [];
-
-                // Connects
-                connections.forEach((c)=>{
-                    if(c.src){
-                        connectionPromises.push(this.executeConnection(c.src,c.dst));
-                    }
-                });
-                
-                let results = await Promise.allSettled(connectionPromises);
-                results.forEach((r)=>{
-                    if(r.status == "fulfilled"){
-                        connectionResponses.push(r.value);
-                    }else{
-                        connectionResponses.push(r.reason);
-                    }
-                })
-
-
-                // Dsiconnects
-                connections.forEach((c)=>{
-                    if(!c.src){
-                        disconnectPromises.push(this.executeConnection(c.src,c.dst));
-                    }
-                });
-                results = await Promise.allSettled(disconnectPromises);
-                results.forEach((r)=>{
-                    if(r.status == "fulfilled"){
-                        connectionResponses.push(r.value);
-                    }else{
-                        connectionResponses.push(r.reason);
-                    }
-                })
-
-                resolve({connections:connectionResponses});
-            }
-
-            // Further TODOs
-            // Get Source Info
-            // SDP
-            // Bitrate
-            // Interfaces
-
-            // Transform
-
-            // Check Network
-            // Check other ???
-
-            // Send to destiantion (if not preview)
-           
-            
-        });
-
+    /**
+     * Parse a crosspoint address like "3" (whole device) or "3.v2" (flow 2 of type video on device 3).
+     * The type characters are shared with the UI and presets (see FLOW_TYPE_FROM_CHAR).
+     */
+    static parseAddress(address:string){
+        let parts = (address+"").split(".");
+        let dev = parts[0];
+        if(parts.length >= 2 && parts[1].length > 0){
+            let type = FLOW_TYPE_FROM_CHAR[parts[1][0]] || "unknown";
+            return {dev:dev, type:type, flowNum:parts[1].slice(1), deviceOnly:false};
+        }
+        return {dev:dev, type:"", flowNum:null, deviceOnly:true};
     }
 
+    private selectFlows(dev:CrosspointDevice|undefined, direction:"senders"|"receivers", addr:any):CrosspointFlow[]{
+        let list:CrosspointFlow[] = [];
+        if(!dev){
+            return list;
+        }
+        let group = dev[direction];
+        for(let type in group){
+            if(!addr.deviceOnly && type != addr.type){
+                continue;
+            }
+            for(let flow of group[type]){
+                if(addr.deviceOnly || (""+flow.num) === addr.flowNum){
+                    list.push(flow);
+                }
+            }
+        }
+        return list;
+    }
 
-    executeConnection(src:CrosspointFlow,dst:CrosspointFlow){
-        return new Promise(async(resolve, reject) => {
-            if(dst){
-                let senderInfo:CrosspointConnectionSenderInfo|null = null;
-                if(src){
-                    SyncLog.log("info", "connect_crosspoint", "Make Connect: Receiver "+ dst.id + "    <   Sender " + src.id)
-                    try{
-                        if(src.id.startsWith("nmos_")){
-                            let nmosId = src.id.slice(5);
-                            senderInfo = await NmosRegistryConnector.instance.connectionGetSenderInfo(nmosId);
-                        }
-                        
-                    }catch(e){
-                        reject({src:src,dst:dst,status:"failed sender info"});
+    /**
+     * Resolve a list of {source, destination} addresses into concrete flow pairs.
+     *
+     * Matching rules (device level routing):
+     *  - every destination flow gets the lowest numbered, not yet used source flow of the same type
+     *  - a destination without a compatible source is left untouched (it is NOT disconnected)
+     *  - source "" or "__disconnect" disconnects all addressed destinations
+     *  - typeFilter (optional) restricts device level routing to these flow types ("routing level")
+     */
+    resolveConnections(list:{source:string, destination:string}[], typeFilter:string[]|null = null){
+        let deviceIndex = new Map<string, CrosspointDevice>();
+        for(let dev of this.crosspointState.devices){
+            deviceIndex.set(""+dev.num, dev);
+        }
+
+        let connections:{src:CrosspointFlow|null, srcDev:CrosspointDevice|null, dst:CrosspointFlow, dstDev:CrosspointDevice}[] = [];
+        let skipped:{source:string, destination:string, dst:string, reason:string}[] = [];
+
+        for(let c of list){
+            let source = (c.source === undefined || c.source === null) ? "" : c.source+"";
+            let destination = c.destination+"";
+            let disconnect = (source == "" || source == "__disconnect");
+
+            let dstAddr = CrosspointAbstraction.parseAddress(destination);
+            let dstDev = deviceIndex.get(dstAddr.dev);
+            let dstFlows = this.selectFlows(dstDev, "receivers", dstAddr);
+            if(typeFilter && dstAddr.deviceOnly){
+                dstFlows = dstFlows.filter((f)=>typeFilter.includes(f.type));
+            }
+            if(dstFlows.length == 0){
+                skipped.push({source, destination, dst:"", reason:"destination not found"});
+                continue;
+            }
+
+            if(disconnect){
+                for(let dstFlow of dstFlows){
+                    connections.push({src:null, srcDev:null, dst:dstFlow, dstDev:dstDev});
+                }
+                continue;
+            }
+
+            let srcAddr = CrosspointAbstraction.parseAddress(source);
+            let srcDev = deviceIndex.get(srcAddr.dev);
+            let srcFlows = this.selectFlows(srcDev, "senders", srcAddr);
+            if(srcFlows.length == 0){
+                skipped.push({source, destination, dst:"", reason:"source not found"});
+                continue;
+            }
+
+            // Sorted once, so "lowest num first" is a simple scan.
+            srcFlows.sort((a,b)=>a.num - b.num);
+            let usedSources = new Set<string>();
+            let single = srcFlows.length == 1 && dstFlows.length == 1;
+
+            for(let dstFlow of dstFlows){
+                let match:CrosspointFlow|null = null;
+                for(let srcFlow of srcFlows){
+                    if(usedSources.has(srcFlow.id)){
+                        continue;
                     }
+                    // A single explicit flow to flow route is always honoured; device level
+                    // matching only pairs flows of the same type.
+                    if(single || srcFlow.type == dstFlow.type){
+                        match = srcFlow;
+                        break;
+                    }
+                }
+                if(match){
+                    usedSources.add(match.id);
+                    connections.push({src:match, srcDev:srcDev, dst:dstFlow, dstDev:dstDev});
                 }else{
-                    SyncLog.log("info", "connect_crosspoint", "Make Connect: Receiver "+ dst.id + "    <   Disconnect")
-                    senderInfo = {
-                        senderId: "disconnect",
-                        interfaces:[],
-                        manifestFile:"",
-                        active:false,
-                        error:"",
-                        transport:""
+                    skipped.push({source, destination, dst:dstFlow.id, reason:"no compatible source flow"});
+                }
+            }
+        }
+
+        // If the same destination is addressed more than once, the last one wins.
+        let byDst = new Map<string, any>();
+        for(let c of connections){
+            byDst.set(c.dst.id, c);
+        }
+        return {connections:Array.from(byDst.values()), skipped};
+    }
+
+    makeConnection(data:any){
+        return new Promise(async(resolve, reject) => {
+            try{
+                let preview = true;
+                let prepare = false;
+                let skipUnchanged = data && data.skipUnchanged === true;
+                let list = [];
+                if(data.hasOwnProperty("multiple") && Array.isArray(data.multiple)){
+                    list = data.multiple;
+                }else if(data.hasOwnProperty("source") && data.hasOwnProperty('destination')){
+                    list = [{source:data.source+"", destination:data.destination+""}];
+                }
+
+                if(data.hasOwnProperty("preview") && data.preview === false){
+                    preview = false;
+                }
+                if(data.hasOwnProperty("prepare") && data.prepare === true){
+                    prepare = true;
+                    preview = false;
+                }
+
+                let typeFilter = Array.isArray(data.types) && data.types.length > 0 ? data.types.map((t)=>""+t) : null;
+                let {connections, skipped} = this.resolveConnections(list, typeFilter);
+
+                let unchanged = 0;
+                if(skipUnchanged){
+                    connections = connections.filter((c)=>{
+                        let target = c.src ? c.src.id : "";
+                        let current = c.dst.connectedFlow || "";
+                        if(target == current){
+                            unchanged++;
+                            return false;
+                        }
+                        return true;
+                    });
+                }
+
+                if(preview){
+                    resolve({
+                        connections: connections.map((c)=>({src:(c.src?c.src.id:null), dst:c.dst.id, status:"preview"})),
+                        skipped, unchanged
+                    });
+                    return;
+                }
+                if(prepare){
+                    resolve({
+                        connections: connections.map((c)=>({src:c.src, dst:c.dst, srcDev:(c.src ? c.srcDev : null), dstDev:c.dstDev, status:"prepare"})),
+                        skipped, unchanged
+                    });
+                    return;
+                }
+
+                // Sender info (incl. SDP download) is fetched once per sender for the whole batch,
+                // not once per receiver, and the number of parallel IS-05 PATCHes is bounded so a
+                // large salvo does not flood the network or the devices.
+                let senderInfoCache = new Map<string, Promise<CrosspointConnectionSenderInfo>>();
+                let limit = this.getConnectConcurrency();
+                let connectionResponses = [];
+
+                let connects = connections.filter((c)=>c.src);
+                let disconnects = connections.filter((c)=>!c.src);
+
+                for(let group of [connects, disconnects]){
+                    let results = await mapLimit(group, limit, (c)=>this.executeConnection(c.src, c.dst, senderInfoCache));
+                    for(let r of results){
+                        connectionResponses.push(r.status == "fulfilled" ? r.value : r.reason);
                     }
                 }
 
-                // TODO handle inactive Sender
+                resolve({connections:connectionResponses, skipped, unchanged});
+            }catch(e){
+                SyncLog.error("crosspoint", "makeConnection failed: "+e.message, e);
+                reject({message:e.message});
+            }
+        });
+    }
 
+    private getConnectConcurrency(){
+        let v = 16;
+        try{
+            if(this.settings && this.settings.nmos && typeof this.settings.nmos.connectConcurrency == "number"){
+                v = Math.max(1, Math.floor(this.settings.nmos.connectConcurrency));
+            }
+        }catch(e){}
+        return v;
+    }
 
-                    
-                if(dst.id.startsWith("nmos_")){
-                    try{
-                        let nmosId = dst.id.slice(5);
-                        let log = await NmosRegistryConnector.instance.makeConnection(nmosId,senderInfo);
-                        if(senderInfo.senderId == "disconnect"){
-                            resolve({src:src,dst:dst,status:"ok_dis", detail:{message:"Success",log:""+log}});
-                        }else{
-                            resolve({src:src,dst:dst,status:"ok", detail:{message:"Success",log:""+log}});
-                        }
-                    }catch(e){
-                        if(e instanceof LoggedError){
-                            reject({src:src,dst:dst,status:"failed", detail:{message:e.message, log:e.logId}});
-                        }else{
-                            reject({src:src,dst:dst,status:"failed", detail:{message:e.message, log:""}});
-                        }
-                        
-                    }
-                }
-            }else{
+    private getSenderInfo(src:CrosspointFlow, cache?:Map<string, Promise<CrosspointConnectionSenderInfo>>){
+        if(!src.id.startsWith("nmos_")){
+            return Promise.resolve(null);
+        }
+        let nmosId = src.id.slice(5);
+        if(cache && cache.has(nmosId)){
+            return cache.get(nmosId);
+        }
+        let p = NmosRegistryConnector.instance.connectionGetSenderInfo(nmosId);
+        if(cache){
+            cache.set(nmosId, p);
+        }
+        return p;
+    }
+
+    executeConnection(src:CrosspointFlow, dst:CrosspointFlow, senderInfoCache?:Map<string, Promise<CrosspointConnectionSenderInfo>>){
+        return new Promise(async(resolve, reject) => {
+            if(!dst){
                 let id = SyncLog.log("warning", "connect_crosspoint", "Connect command without destination.")
                 reject({src:src,dst:dst,status:"nc", detail:{message:"Destination missing",log:id}});
+                return;
+            }
+            if(!dst.id.startsWith("nmos_")){
+                let id = SyncLog.log("warning", "connect_crosspoint", "Destination "+dst.id+" is not an NMOS receiver, can not connect.");
+                reject({src:src,dst:dst,status:"nc", detail:{message:"Destination is not controllable",log:id}});
+                return;
+            }
+
+            let senderInfo:CrosspointConnectionSenderInfo|null = null;
+            if(src){
+                SyncLog.log("info", "connect_crosspoint", "Make Connect: Receiver "+ dst.id + "    <   Sender " + src.id)
+                try{
+                    senderInfo = await this.getSenderInfo(src, senderInfoCache);
+                }catch(e){
+                    senderInfo = null;
+                }
+                if(!senderInfo){
+                    reject({src:src,dst:dst,status:"failed", detail:{message:"Failed to get sender info", log:""}});
+                    return;
+                }
+            }else{
+                SyncLog.log("info", "connect_crosspoint", "Make Connect: Receiver "+ dst.id + "    <   Disconnect")
+                senderInfo = {
+                    senderId: "disconnect",
+                    interfaces:[],
+                    manifestFile:"",
+                    active:false,
+                    error:"",
+                    transport:""
+                }
+            }
+
+            try{
+                let nmosId = dst.id.slice(5);
+                let log = await NmosRegistryConnector.instance.makeConnection(nmosId,senderInfo);
+                if(senderInfo.senderId == "disconnect"){
+                    resolve({src:src,dst:dst,status:"ok_dis", detail:{message:"Success",log:""+log}});
+                }else{
+                    resolve({src:src,dst:dst,status:"ok", detail:{message:"Success",log:""+log}});
+                }
+            }catch(e){
+                if(e instanceof LoggedError){
+                    reject({src:src,dst:dst,status:"failed", detail:{message:e.message, log:e.logId}});
+                }else{
+                    reject({src:src,dst:dst,status:"failed", detail:{message:e.message, log:""}});
+                }
             }
         });
     }
@@ -461,28 +457,29 @@ const md5 = data => crypto.createHash('md5').update(data).digest("hex")
         }
         let nmos_senderId = "nmos_"+senderId
         let src:CrosspointFlow = null;
+        let dsts:CrosspointFlow[] = [];
         for(let dev of this.crosspointState.devices){
             for(let type of Object.keys(dev.senders)){
                 for( let flow of dev.senders[type]){
                     if(flow.id == nmos_senderId){
                        src = flow;
-                       break;
+                    }
+                }
+            }
+            for(let type of Object.keys(dev.receivers)){
+                for( let flow of dev.receivers[type]){
+                    if(flow.connectedFlow == nmos_senderId){
+                        dsts.push(flow);
                     }
                 }
             }
         }
 
-        if(src){
-            for(let dev of this.crosspointState.devices){
-                for(let type of Object.keys(dev.receivers)){
-                    for( let flow of dev.receivers[type]){
-                        if(flow.connectedFlow == nmos_senderId){
-                           let dst = flow;
-                           this.executeConnection(src,dst).then(()=>{}).catch(()=>{});
-                           SyncLog.info("crosspoint","Executed reconnection on SDP Changed: " + src.id +" > "+dst.id);
-                        }
-                    }
-                }
+        if(src && dsts.length > 0){
+            let cache = new Map<string, Promise<CrosspointConnectionSenderInfo>>();
+            mapLimit(dsts, this.getConnectConcurrency(), (dst)=>this.executeConnection(src, dst, cache)).then(()=>{}).catch(()=>{});
+            for(let dst of dsts){
+                SyncLog.info("crosspoint","Executed reconnection on SDP Changed: " + src.id +" > "+dst.id);
             }
         }
     }
@@ -501,7 +498,12 @@ const md5 = data => crypto.createHash('md5').update(data).digest("hex")
     updateReturn(data:any){
         if(data.hasOwnProperty("crosspointState")){
             this.crosspointState = data.crosspointState;
-            this.syncCrosspoint.setState(this.crosspointState);
+            // The state was just JSON.parsed from the worker message, nobody else holds a
+            // reference, so the sync object can take it over without a deep copy.
+            this.syncCrosspoint.setState(this.crosspointState, 0, false, true);
+            for(let l of this.stateListeners){
+                try{ l(this.crosspointState); }catch(e){ SyncLog.error("crosspoint", "State listener failed: "+e.message, e); }
+            }
         }
 
         if(data.hasOwnProperty("log")){

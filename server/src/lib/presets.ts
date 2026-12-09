@@ -22,7 +22,7 @@
 
 import { SyncObject } from "./SyncServer/syncObject";
 import { SyncLog } from "./syncLog";
-import { CrosspointState } from "./crosspointAbstraction";
+import { CrosspointState, FLOW_TYPE_TO_CHAR } from "./crosspointAbstraction";
 
 const fs = require("fs");
 
@@ -56,22 +56,33 @@ interface FlowIndexEntry {
     label: string;
 }
 
-const TYPE_CHAR: { [key: string]: string } = {
-    video: "v",
-    audio: "a",
-    data: "d",
-    audiochannel: "c",
-    websocket: "w",
-    mqtt: "m",
-    unknown: "u",
-};
+export interface PresetDiffEntry {
+    destinationId: string;
+    destinationLabel: string;
+    fromLabel: string;
+    toLabel: string;
+    status: "change" | "unchanged" | "missing";
+    reason?: string;
+}
+
+export interface PresetStatus {
+    /** ids of presets whose every connection matches the live routing right now */
+    active: string[];
+    lastRecalled: { id: string; name: string; at: number } | null;
+}
 
 export class PresetManager {
     public static instance: PresetManager | null = null;
 
     public syncPresets: SyncObject;
+    public syncPresetStatus: SyncObject;
 
     private state: PresetFileState = { presets: {} };
+    private status: PresetStatus = { active: [], lastRecalled: null };
+    private lastCrosspointState: CrosspointState | null = null;
+
+    // Listeners for status changes (used by control panels for preset tally).
+    private statusListeners: ((status: PresetStatus) => void)[] = [];
 
     constructor() {
         if (PresetManager.instance == null) {
@@ -79,6 +90,75 @@ export class PresetManager {
         }
         this.load();
         this.syncPresets = new SyncObject("presets", this.list());
+        this.syncPresetStatus = new SyncObject("presetStatus", this.status);
+    }
+
+    onStatusChange(listener: (status: PresetStatus) => void) {
+        this.statusListeners.push(listener);
+    }
+
+    private listListeners: (() => void)[] = [];
+    /** Called after any preset was saved, renamed, deleted or imported. */
+    onListChange(listener: () => void) {
+        this.listListeners.push(listener);
+    }
+
+    getStatus(): PresetStatus {
+        return this.status;
+    }
+
+    /**
+     * Recompute which presets are currently "active" (fully matching the live routing).
+     * Called on every crosspoint state change; cost is O(receivers + stored connections).
+     */
+    updateStatus(crosspointState: CrosspointState | null = this.lastCrosspointState) {
+        if (!crosspointState) {
+            return;
+        }
+        this.lastCrosspointState = crosspointState;
+        const { receiverIndex } = this.buildFlowIndex(crosspointState);
+        let active: string[] = [];
+        for (let p of this.list()) {
+            if (p.connections.length == 0) {
+                continue;
+            }
+            let match = true;
+            for (let c of p.connections) {
+                let r = receiverIndex[c.destinationId];
+                if (!r || (r.connectedFlow || "") !== (c.sourceId || "")) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                active.push(p.id);
+            }
+        }
+        let changed = active.join(",") !== this.status.active.join(",");
+        if (changed) {
+            this.status = { ...this.status, active };
+            this.publishStatus();
+        }
+    }
+
+    private publishStatus() {
+        this.syncPresetStatus.setState(this.status);
+        for (let l of this.statusListeners) {
+            try {
+                l(this.status);
+            } catch (e) {
+                SyncLog.log("error", "Presets", "Preset status listener failed.", e);
+            }
+        }
+    }
+
+    markRecalled(id: string) {
+        let p = this.get(id);
+        if (!p) {
+            return;
+        }
+        this.status = { ...this.status, lastRecalled: { id, name: p.name, at: Date.now() } };
+        this.publishStatus();
     }
 
     private load() {
@@ -104,7 +184,10 @@ export class PresetManager {
             if (!fs.existsSync("./state")) {
                 fs.mkdirSync("./state");
             }
-            fs.writeFileSync("./state/presets.json", JSON.stringify(this.state, null, 2));
+            // Write to a temp file and rename, so a crash mid-write can never leave a
+            // truncated presets.json behind.
+            fs.writeFileSync("./state/presets.json.tmp", JSON.stringify(this.state, null, 2));
+            fs.renameSync("./state/presets.json.tmp", "./state/presets.json");
         } catch (e) {
             // This one we do NOT swallow silently: a preset the operator thinks is saved
             // but isn't is exactly the kind of failure that erodes trust in the tool.
@@ -115,6 +198,14 @@ export class PresetManager {
 
     private pushSync() {
         this.syncPresets.setState(this.list());
+        this.updateStatus();
+        for (let l of this.listListeners) {
+            try {
+                l();
+            } catch (e) {
+                SyncLog.log("error", "Presets", "Preset list listener failed.", e);
+            }
+        }
     }
 
     list(): Preset[] {
@@ -133,7 +224,7 @@ export class PresetManager {
             for (let type of Object.keys(dev.senders)) {
                 for (let flow of (dev.senders as any)[type]) {
                     senderIndex[flow.id] = {
-                        address: `${dev.num}.${TYPE_CHAR[type] || "u"}${flow.num}`,
+                        address: `${dev.num}.${FLOW_TYPE_TO_CHAR[type] || "u"}${flow.num}`,
                         label: `${dev.alias || dev.name} / ${flow.alias || flow.name}`,
                     };
                 }
@@ -141,7 +232,7 @@ export class PresetManager {
             for (let type of Object.keys(dev.receivers)) {
                 for (let flow of (dev.receivers as any)[type]) {
                     receiverIndex[flow.id] = {
-                        address: `${dev.num}.${TYPE_CHAR[type] || "u"}${flow.num}`,
+                        address: `${dev.num}.${FLOW_TYPE_TO_CHAR[type] || "u"}${flow.num}`,
                         label: `${dev.alias || dev.name} / ${flow.alias || flow.name}`,
                         connectedFlow: flow.connectedFlow,
                     };
@@ -161,7 +252,7 @@ export class PresetManager {
         if (!name || !name.trim()) {
             throw new Error("Preset name must not be empty.");
         }
-        const { receiverIndex } = this.buildFlowIndex(crosspointState);
+        const { senderIndex, receiverIndex } = this.buildFlowIndex(crosspointState);
 
         let targetIds: string[];
         if (type === "absolute") {
@@ -179,7 +270,11 @@ export class PresetManager {
                 destinationId: id,
                 destinationLabel: r.label,
                 sourceId: r.connectedFlow || "",
-                sourceLabel: r.connectedFlow || "(disconnected)",
+                sourceLabel: !r.connectedFlow
+                    ? "(disconnected)"
+                    : senderIndex[r.connectedFlow]
+                    ? senderIndex[r.connectedFlow].label
+                    : r.connectedFlow,
             };
         });
 
@@ -229,24 +324,34 @@ export class PresetManager {
      * Resolve a stored preset against the *current* crosspoint state.
      * Never throws for missing endpoints - returns what it can apply plus warnings
      * for anything it can't, so callers can decide how to surface partial application.
+     *
+     * With skipUnchanged (default for recall), destinations that already carry the stored
+     * source are left out, so a recall only PATCHes receivers that actually change. This
+     * avoids needless re-activation glitches on receivers that are already correct.
      */
     resolve(
         id: string,
-        crosspointState: CrosspointState
-    ): { multiple: ResolvedConnection[]; warnings: string[]; presetName: string | null } {
+        crosspointState: CrosspointState,
+        skipUnchanged: boolean = false
+    ): { multiple: ResolvedConnection[]; warnings: string[]; presetName: string | null; unchanged: number } {
         let preset = this.get(id);
         if (!preset) {
-            return { multiple: [], warnings: [`Preset with id "${id}" does not exist.`], presetName: null };
+            return { multiple: [], warnings: [`Preset with id "${id}" does not exist.`], presetName: null, unchanged: 0 };
         }
 
         const { senderIndex, receiverIndex } = this.buildFlowIndex(crosspointState);
         let multiple: ResolvedConnection[] = [];
         let warnings: string[] = [];
+        let unchanged = 0;
 
         for (let c of preset.connections) {
             let dst = receiverIndex[c.destinationId];
             if (!dst) {
                 warnings.push(`Destination "${c.destinationLabel}" is no longer present, skipped.`);
+                continue;
+            }
+            if (skipUnchanged && (dst.connectedFlow || "") === (c.sourceId || "")) {
+                unchanged++;
                 continue;
             }
             if (!c.sourceId) {
@@ -263,7 +368,124 @@ export class PresetManager {
             multiple.push({ source: src.address, destination: dst.address });
         }
 
-        return { multiple, warnings, presetName: preset.name };
+        return { multiple, warnings, presetName: preset.name, unchanged };
+    }
+
+    /** Dry run: what would a recall change right now? */
+    diff(id: string, crosspointState: CrosspointState): { presetName: string; entries: PresetDiffEntry[] } | null {
+        let preset = this.get(id);
+        if (!preset) {
+            return null;
+        }
+        const { senderIndex, receiverIndex } = this.buildFlowIndex(crosspointState);
+        let labelOf = (flowId: string) =>
+            !flowId ? "(disconnected)" : senderIndex[flowId] ? senderIndex[flowId].label : flowId;
+
+        let entries: PresetDiffEntry[] = preset.connections.map((c) => {
+            let dst = receiverIndex[c.destinationId];
+            if (!dst) {
+                return {
+                    destinationId: c.destinationId,
+                    destinationLabel: c.destinationLabel,
+                    fromLabel: "",
+                    toLabel: c.sourceLabel,
+                    status: "missing",
+                    reason: "destination not present",
+                };
+            }
+            if (c.sourceId && !senderIndex[c.sourceId]) {
+                return {
+                    destinationId: c.destinationId,
+                    destinationLabel: dst.label,
+                    fromLabel: labelOf(dst.connectedFlow),
+                    toLabel: c.sourceLabel,
+                    status: "missing",
+                    reason: "source not present",
+                };
+            }
+            let same = (dst.connectedFlow || "") === (c.sourceId || "");
+            return {
+                destinationId: c.destinationId,
+                destinationLabel: dst.label,
+                fromLabel: labelOf(dst.connectedFlow),
+                toLabel: labelOf(c.sourceId),
+                status: same ? "unchanged" : "change",
+            };
+        });
+        return { presetName: preset.name, entries };
+    }
+
+    duplicate(id: string, name?: string): Preset {
+        let src = this.get(id);
+        if (!src) {
+            throw new Error(`Preset with id "${id}" does not exist.`);
+        }
+        let now = Date.now();
+        let copy: Preset = {
+            ...JSON.parse(JSON.stringify(src)),
+            id: this.generateId(),
+            name: (name && name.trim()) || src.name + " (copy)",
+            createdAt: now,
+            updatedAt: now,
+        };
+        this.state.presets[copy.id] = copy;
+        this.persist();
+        this.pushSync();
+        return copy;
+    }
+
+    exportAll(): { version: number; exportedAt: number; presets: Preset[] } {
+        return { version: 1, exportedAt: Date.now(), presets: this.list() };
+    }
+
+    /**
+     * Import presets from an export. mode "merge" keeps existing presets and overwrites
+     * ones with the same id; "replace" drops everything first. Invalid entries are skipped
+     * and reported, never half-imported.
+     */
+    import(data: any, mode: "merge" | "replace" = "merge"): { imported: number; skipped: string[] } {
+        let list: any[] = Array.isArray(data) ? data : data && Array.isArray(data.presets) ? data.presets : null;
+        if (!list) {
+            throw new Error("Import data must be an export object or an array of presets.");
+        }
+        let skipped: string[] = [];
+        let valid: Preset[] = [];
+        for (let p of list) {
+            if (
+                !p ||
+                typeof p.name !== "string" ||
+                (p.type !== "absolute" && p.type !== "relative") ||
+                !Array.isArray(p.connections) ||
+                p.connections.some((c: any) => !c || typeof c.destinationId !== "string")
+            ) {
+                skipped.push(p && p.name ? String(p.name) : "(unnamed)");
+                continue;
+            }
+            let now = Date.now();
+            valid.push({
+                id: typeof p.id === "string" && p.id ? p.id : this.generateId(),
+                name: p.name,
+                type: p.type,
+                connections: p.connections.map((c: any) => ({
+                    destinationId: c.destinationId,
+                    destinationLabel: String(c.destinationLabel || c.destinationId),
+                    sourceId: String(c.sourceId || ""),
+                    sourceLabel: String(c.sourceLabel || c.sourceId || "(disconnected)"),
+                })),
+                createdAt: typeof p.createdAt === "number" ? p.createdAt : now,
+                updatedAt: typeof p.updatedAt === "number" ? p.updatedAt : now,
+            });
+        }
+        if (mode === "replace") {
+            this.state.presets = {};
+        }
+        for (let p of valid) {
+            this.state.presets[p.id] = p;
+        }
+        this.persist();
+        this.pushSync();
+        SyncLog.log("info", "Presets", `Imported ${valid.length} preset(s) (${mode}), skipped ${skipped.length}.`, null);
+        return { imported: valid.length, skipped };
     }
 
     private generateId(): string {

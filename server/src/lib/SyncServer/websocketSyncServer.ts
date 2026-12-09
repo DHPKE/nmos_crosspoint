@@ -158,6 +158,11 @@ export class WebsocketSyncServer {
         if (index > -1) {
             this.clientList.splice(index, 1);
         }
+        // Without this, closed sockets stayed subscribed forever: every state change kept
+        // being serialized for them and the client objects were never garbage collected.
+        for (const name of Object.keys(this.syncObjectList)) {
+            this.syncObjectList[name].removeClient(client);
+        }
     }
 
     private constructor(address:string, port:number) {
@@ -184,10 +189,11 @@ export class WebsocketSyncServer {
             res.sendFile(path.resolve("./") + "/public/index.html");
         });
 
-        const ls = this.server.listen(port, address, (e) => {
-            SyncLog.log("error", "Server", "Failed to start on: "+address+":"+port, e )
-        },() => {
+        const ls = this.server.listen(port, address, () => {
             SyncLog.log("info", "Server", "Listening to: "+address+":"+port )
+        });
+        ls.on("error", (e) => {
+            SyncLog.log("error", "Server", "Failed to start on: "+address+":"+port, e )
         });
 
         ls.on("upgrade", (request, socket, head) => {

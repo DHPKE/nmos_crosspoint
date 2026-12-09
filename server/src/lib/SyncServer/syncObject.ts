@@ -57,11 +57,28 @@ export class SyncObject {
 
     private send(action: string, data, objectId: string | number = 0) {
         objectId = "" + objectId;
+        // Serialize once per broadcast instead of once per subscribed client. With large
+        // crosspoint patches and several operators this was a significant share of CPU time.
+        let raw: string | null = null;
         this.clientList.forEach((c) => {
             if (c.objectId == objectId) {
-                c.client.sendObjectSyncData(this.name, action, objectId, data);
+                if (raw === null) {
+                    raw = JSON.stringify({
+                        type: "sync",
+                        channel: this.name,
+                        objectId: objectId,
+                        action: action,
+                        data: data,
+                    });
+                }
+                c.client.sendRaw(raw);
             }
         });
+    }
+
+    /** Remove a client from every objectId of this sync object (used when a socket closes). */
+    removeClient(client: WebsocketClient) {
+        this.clientList = this.clientList.filter((c) => c.client !== client);
     }
 
     getState(objectId: string | number = 0) {
@@ -86,7 +103,11 @@ export class SyncObject {
         //return JSON.parse(JSON.stringify(obj));
     }
 
-    setState(data, objectId: string | number = 0, clientReset = false) {
+    /**
+     * @param takeOwnership set to true if the caller hands over `data` and will not mutate it
+     *        afterwards (e.g. it was freshly JSON.parsed). Skips a full deep copy.
+     */
+    setState(data, objectId: string | number = 0, clientReset = false, takeOwnership = false) {
         objectId = "" + objectId;
         
         if(!this.state[objectId]){
@@ -95,7 +116,7 @@ export class SyncObject {
         //let patch = createPatch(this.state[objectId], data);
         var patch = jsonpatch.compare(this.state[objectId], data);
 
-        this.state[objectId] = this.copyObject(data);
+        this.state[objectId] = takeOwnership ? data : this.copyObject(data);
         if (clientReset) {
             this.send("init", this.state[objectId], objectId);
         } else {

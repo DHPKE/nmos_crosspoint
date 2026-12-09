@@ -673,6 +673,17 @@ export class NmosRegistryConnector {
         CrosspointAbstraction.instance.reconnectOnChangesFromNmos(senderId);
     }
 
+    /** Read a timeout (ms) from settings.nmos, falling back to a sane default. */
+    private getTimeout(name:string, def:number){
+        try{
+            let v = this.settings && this.settings.nmos ? this.settings.nmos[name] : undefined;
+            if(typeof v == "number" && v > 0){
+                return v;
+            }
+        }catch(e){}
+        return def;
+    }
+
     async connectionGetSenderInfo(senderId:string){
         let info:CrosspointConnectionSenderInfo = {
             senderId: senderId,
@@ -710,7 +721,7 @@ export class NmosRegistryConnector {
         //}else{
             // Load manifest
             try{
-                let sdp = await axios.get(sender.manifest_href)
+                let sdp = await axios.get(sender.manifest_href, {timeout: this.getTimeout("manifestTimeout", 5000)})
                 info.manifestFile = sdp.data;
             }catch(e){
                 info.error = "Can not load Manifest from sender: " + e.code;
@@ -882,7 +893,7 @@ export class NmosRegistryConnector {
             }
             let patchHref = href.href + fixSlash + "single/receivers/" + receiverId + "/staged"
             try{
-                let result = await axios.patch(patchHref, patch, {timeout:30000});
+                let result = await axios.patch(patchHref, patch, {timeout:this.getTimeout("patchTimeout", 10000)});
                 return SyncLog.log("success", "nmos_connect", "Successfully patched: "+receiverId, {href:patchHref, data:patch})
             }catch(e){
                 if (axios.isAxiosError(e)) {
@@ -980,7 +991,7 @@ export class NmosRegistryConnector {
                 }
                 let patchHref = href.href + fixSlash + "single/senders/" + senderId + "/staged";
                 try{
-                    await axios.patch(patchHref, patch, {timeout:30000});
+                    await axios.patch(patchHref, patch, {timeout:this.getTimeout("patchTimeout", 10000)});
                     SyncLog.log("success", "nmos", "Successfully enabled: "+senderId, {href:patchHref, data:patch})
                     return;
                 }catch(e){
@@ -1064,7 +1075,7 @@ export class NmosRegistryConnector {
                 }
                 let patchHref = href.href + fixSlash + "single/senders/" + senderId + "/staged";
                 try{
-                    await axios.patch(patchHref, patch, {timeout:30000});
+                    await axios.patch(patchHref, patch, {timeout:this.getTimeout("patchTimeout", 10000)});
                     SyncLog.log("success", "nmos", "Successfully set multicast: "+senderId, {href:patchHref, data:patch});
 
 
@@ -1105,13 +1116,10 @@ export class NmosRegistryConnector {
         return new Promise((resolve, reject) => {
             let promises = [];
             hrefList.forEach((href) => {
-                promises.push(axios.get(href));
-                axios.get(href).then(response=>{
-                
-                }).catch(e=>{
-                    // TODO Logging
-                    //console.log(e)
-                });
+                // One request per href (previously every href was requested twice).
+                let p = axios.get(href, {timeout: this.getTimeout("queryTimeout", 5000)});
+                p.catch(()=>{});
+                promises.push(p);
             });
             
             Promise.any(promises)

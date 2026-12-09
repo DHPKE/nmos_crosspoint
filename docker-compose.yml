@@ -11,6 +11,9 @@ services:
     domainname: local
     ports:
     - "80:80"
+    # Only needed if SKAARHOJ UniSketch panels connect to this server (Raw Panel client mode),
+    # must match "listenPort" on the Panels page:
+    # - "9923:9923"
     volumes:
     - "./server/config:/nmos-crosspoint/server/config"
     - "./server/state:/nmos-crosspoint/server/state"

@@ -63,6 +63,16 @@
     let presetType: "absolute" | "relative" = "absolute";
     let saveSnapshotModal: any;
     let recallSnapshotModal: any;
+    let diffModal: any;
+    let overwritePresetId: string = "";   // "" = save as new preset
+    let presetStatus: { active: string[], lastRecalled: { id: string, name: string, at: number } | null } = { active: [], lastRecalled: null };
+    let presetStatusSync: Subject<any>;
+    let presetDiff: { presetId: string, presetName: string, entries: any[] } | null = null;
+    let presetFilter = "";
+    let importInput: HTMLInputElement;
+    $: filteredPresets = presetFilter.trim() == ""
+      ? presets
+      : presets.filter((p) => p.name.toLowerCase().includes(presetFilter.trim().toLowerCase()));
 
     let flowTypes = ["video", "audio", "data", "mqtt", "websocket", "audiochannel", "unknown"];
 
@@ -127,6 +137,13 @@
       presetSync = ServerConnector.sync("presets");
       presetSync.subscribe((list:any)=>{
         presets = Array.isArray(list) ? list : [];
+      });
+      // Which presets match the live routing right now (tally) and which one was recalled last.
+      presetStatusSync = ServerConnector.sync("presetStatus");
+      presetStatusSync.subscribe((st:any)=>{
+        if(st && Array.isArray(st.active)){
+          presetStatus = st;
+        }
       });
 
       sync = ServerConnector.sync("crosspoint");
@@ -408,6 +425,10 @@
         presetSync.unsubscribe();
         ServerConnector.unsync("presets");
       }
+      if(presetStatusSync){
+        presetStatusSync.unsubscribe();
+        ServerConnector.unsync("presetStatus");
+      }
       });
 
  
@@ -643,6 +664,13 @@
           case "data":
             return "d";
             break;
+          // Must match FLOW_TYPE_TO_CHAR on the server, otherwise these flows can not be routed.
+          case "audiochannel":
+            return "c";
+          case "websocket":
+            return "w";
+          case "mqtt":
+            return "m";
           default:
             return "u";
         }
@@ -846,6 +874,7 @@
         }
         const now = new Date();
         snapshotName = `Preset ${now.toLocaleDateString()} ${now.toLocaleTimeString()}`;
+        overwritePresetId = "";
         saveSnapshotModal.showModal();
       }
 
@@ -859,6 +888,9 @@
         }
 
         let payload:any = { name: snapshotName, type: presetType };
+        if (overwritePresetId != "") {
+          payload.id = overwritePresetId;
+        }
         if (presetType === "relative") {
           payload.receiverIds = preparedConnectList
             .filter((c:any) => c.dst)
@@ -891,25 +923,107 @@
         recallSnapshotModal.showModal();
       }
 
-      function recallSnapshot(presetId: string) {
-        ServerConnector.post("presetRecall", { id: presetId }).then((response:any) => {
-          if (response.warnings && response.warnings.length > 0) {
+      function recallSnapshot(presetId: string, force: boolean = false) {
+        ServerConnector.post("presetRecall", { id: presetId, force: force }).then((response:any) => {
+          let data = response.data || {};
+          let warnings = data.warnings || [];
+          let changed = Array.isArray(data.connections) ? data.connections.length : 0;
+          let failed = Array.isArray(data.connections) ? data.connections.filter((c:any) => c && c.status == "failed").length : 0;
+          let summary = `${changed} changed, ${data.unchanged || 0} already correct` + (failed > 0 ? `, ${failed} failed` : "");
+          if (warnings.length > 0 || failed > 0) {
             ServerConnector.addFeedback({
-              message: "Preset recalled with warnings: " + response.warnings.join(" "),
+              message: `Preset recalled with warnings (${summary}). ` + warnings.join(" "),
               level: "warning"
             });
           } else {
             ServerConnector.addFeedback({
-              message: "Preset recalled.",
+              message: `Preset recalled (${summary}).`,
               level: "success"
             });
           }
+          if (Array.isArray(data.connections) && data.connections.length > 0) {
+            showConnectResponse(data);
+          }
           recallSnapshotModal.close();
+          if (diffModal) diffModal.close();
         }).catch((e:any) => {
           ServerConnector.addFeedback({
             message: "Can not recall preset: " + (e && e.message ? e.message : e),
             level: "error"
           });
+        });
+      }
+
+      function showPresetDiff(presetId: string) {
+        ServerConnector.post("presetDiff", { id: presetId }).then((response:any) => {
+          presetDiff = { presetId, presetName: response.data.presetName, entries: response.data.entries };
+          diffModal.showModal();
+        }).catch((e:any) => {
+          ServerConnector.addFeedback({ message: "Can not preview preset: " + (e && e.message ? e.message : e), level: "error" });
+        });
+      }
+
+      function overwritePreset(preset: Preset) {
+        if (preset.type === "relative" && preparedConnectList.length === 0) {
+          ServerConnector.addFeedback({
+            message: "Relative preset: prepare the connections to store first (they are not taken).",
+            level: "warning"
+          });
+          return;
+        }
+        presetType = preset.type;
+        snapshotName = preset.name;
+        overwritePresetId = preset.id;
+        recallSnapshotModal.close();
+        saveSnapshotModal.showModal();
+      }
+
+      function duplicatePreset(preset: Preset) {
+        ServerConnector.post("presetDuplicate", { id: preset.id }).catch((e:any) => {
+          ServerConnector.addFeedback({ message: "Can not duplicate preset: " + (e && e.message ? e.message : e), level: "error" });
+        });
+      }
+
+      function renamePreset(preset: Preset) {
+        let name = prompt("New name for preset", preset.name);
+        if (name && name.trim() && name.trim() != preset.name) {
+          ServerConnector.post("presetRename", { id: preset.id, name: name.trim() }).catch((e:any) => {
+            ServerConnector.addFeedback({ message: "Can not rename preset: " + (e && e.message ? e.message : e), level: "error" });
+          });
+        }
+      }
+
+      function exportPresets() {
+        ServerConnector.get("presetExport").then((response:any) => {
+          let blob = new Blob([JSON.stringify(response.data, null, 2)], { type: "application/json" });
+          let a = document.createElement("a");
+          a.href = URL.createObjectURL(blob);
+          a.download = "nmos-crosspoint-presets-" + new Date().toISOString().slice(0, 10) + ".json";
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        }).catch((e:any) => {
+          ServerConnector.addFeedback({ message: "Can not export presets: " + (e && e.message ? e.message : e), level: "error" });
+        });
+      }
+
+      function importPresets(ev: Event) {
+        let input = ev.target as HTMLInputElement;
+        let file = input.files && input.files[0];
+        if (!file) return;
+        file.text().then((text) => {
+          let data = JSON.parse(text);
+          let replace = confirm("Replace ALL existing presets with the imported ones?\n\nOK = replace, Cancel = merge (same ids are overwritten).");
+          return ServerConnector.post("presetImport", { data, mode: replace ? "replace" : "merge" });
+        }).then((response:any) => {
+          let r = response.data;
+          ServerConnector.addFeedback({
+            message: `Imported ${r.imported} preset(s)` + (r.skipped.length ? `, skipped ${r.skipped.length} invalid: ${r.skipped.join(", ")}` : "."),
+            level: r.skipped.length ? "warning" : "success"
+          });
+        }).catch((e:any) => {
+          ServerConnector.addFeedback({ message: "Can not import presets: " + (e && e.message ? e.message : e), level: "error" });
+        }).finally(() => {
+          input.value = "";
         });
       }
 
@@ -1197,7 +1311,10 @@
         <form method="dialog">
           <button class="btn btn-sm btn-circle btn-ghost absolute right-2 top-2">✕</button>
         </form>
-        <h3 class="font-bold text-lg">Save Preset</h3>
+        <h3 class="font-bold text-lg">{overwritePresetId ? "Update Preset" : "Save Preset"}</h3>
+        {#if overwritePresetId}
+          <p class="text-sm opacity-70">The stored routing of this preset will be replaced with the current state.</p>
+        {/if}
 
         <div class="form-control py-2">
           <label class="label cursor-pointer justify-start gap-2">
@@ -1245,6 +1362,14 @@
         </form>
         <h3 class="font-bold text-lg">Recall Preset</h3>
         
+        <div class="flex gap-2 py-2 items-center">
+          <input bind:value={presetFilter} type="text" placeholder="Filter presets" class="input input-bordered input-sm w-64" />
+          <div class="flex-1"></div>
+          <button on:click={exportPresets} class="btn btn-sm">Export</button>
+          <button on:click={() => importInput.click()} class="btn btn-sm">Import</button>
+          <input bind:this={importInput} on:change={importPresets} type="file" accept="application/json,.json" style="display:none" />
+        </div>
+
         {#if presets.length === 0}
           <p class="py-4">No presets saved yet.</p>
         {:else}
@@ -1254,20 +1379,33 @@
                 <tr>
                   <th>Name</th>
                   <th>Type</th>
+                  <th>State</th>
                   <th>Updated</th>
                   <th>Connections</th>
                   <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
-                {#each presets as preset}
+                {#each filteredPresets as preset (preset.id)}
                   <tr>
                     <td>{preset.name}</td>
                     <td><span class="badge {(preset.type === 'absolute' ? 'badge-primary' : 'badge-secondary')}">{preset.type}</span></td>
+                    <td>
+                      {#if presetStatus.active.includes(preset.id)}
+                        <span class="badge badge-success" title="The live routing matches this preset">active</span>
+                      {/if}
+                      {#if presetStatus.lastRecalled && presetStatus.lastRecalled.id == preset.id}
+                        <span class="badge badge-ghost" title={new Date(presetStatus.lastRecalled.at).toLocaleString()}>last recalled</span>
+                      {/if}
+                    </td>
                     <td>{new Date(preset.updatedAt).toLocaleString()}</td>
                     <td>{preset.connections.length}</td>
-                    <td>
-                      <button on:click={() => recallSnapshot(preset.id)} class="btn btn-sm btn-primary">Recall</button>
+                    <td class="whitespace-nowrap">
+                      <button on:click={() => recallSnapshot(preset.id)} class="btn btn-sm btn-primary" title="Only receivers that differ are switched">Recall</button>
+                      <button on:click={() => showPresetDiff(preset.id)} class="btn btn-sm" title="Show what a recall would change">Preview</button>
+                      <button on:click={() => overwritePreset(preset)} class="btn btn-sm" title="Store the current routing into this preset">Update</button>
+                      <button on:click={() => renamePreset(preset)} class="btn btn-sm">Rename</button>
+                      <button on:click={() => duplicatePreset(preset)} class="btn btn-sm">Duplicate</button>
                       <button on:click={() => deleteSnapshot(preset.id, preset.name)} class="btn btn-sm btn-error">Delete</button>
                     </td>
                   </tr>
@@ -1282,5 +1420,48 @@
             <button class="btn">Close</button>
           </form>
         </div>
+      </div>
+    </dialog>
+
+    <!-- Preset Preview (diff) Dialog -->
+    <dialog bind:this={diffModal} class="modal">
+      <div class="modal-box" style="max-width:80%;">
+        <form method="dialog">
+          <button class="btn btn-sm btn-circle btn-ghost absolute right-2 top-2">✕</button>
+        </form>
+        {#if presetDiff}
+          <h3 class="font-bold text-lg">Preview: {presetDiff.presetName}</h3>
+          <p class="py-2">
+            {presetDiff.entries.filter((e) => e.status == "change").length} change(s),
+            {presetDiff.entries.filter((e) => e.status == "unchanged").length} already correct,
+            {presetDiff.entries.filter((e) => e.status == "missing").length} not resolvable.
+          </p>
+          <div class="overflow-x-auto" style="max-height:60vh;">
+            <table class="table table-sm">
+              <thead>
+                <tr><th>Destination</th><th>Now</th><th></th><th>After recall</th><th>Status</th></tr>
+              </thead>
+              <tbody>
+                {#each presetDiff.entries.filter((e) => e.status != "unchanged") as e}
+                  <tr>
+                    <td>{e.destinationLabel}</td>
+                    <td>{e.fromLabel}</td>
+                    <td>→</td>
+                    <td>{e.toLabel}</td>
+                    <td>
+                      {#if e.status == "change"}<span class="badge badge-warning">change</span>{/if}
+                      {#if e.status == "missing"}<span class="badge badge-error" title={e.reason}>missing</span>{/if}
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+          <div class="modal-action">
+            <button on:click={() => presetDiff && recallSnapshot(presetDiff.presetId)} class="btn btn-primary">Recall changes</button>
+            <button on:click={() => presetDiff && recallSnapshot(presetDiff.presetId, true)} class="btn" title="Re-send every connection of the preset, even unchanged ones">Force recall all</button>
+            <form method="dialog"><button class="btn">Close</button></form>
+          </div>
+        {/if}
       </div>
     </dialog>

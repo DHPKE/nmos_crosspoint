@@ -37,7 +37,7 @@ export class WebsocketClient {
         this.authSeed = Crypto.createHash('sha1').update(""+Math.random()).digest('hex');
 
         this.ws.on("message", (text: string) => {
-            if (text == "ping" && this.ws.OPEN) {
+            if (text == "ping" && this.ws.readyState === WebSocket.OPEN) {
                 this.ws.send("pong");
             } else {
                 try {
@@ -59,13 +59,19 @@ export class WebsocketClient {
 
     destructor() {}
     isConnected() {
-        return !this.ws.CLOSED;
+        return this.ws.readyState === WebSocket.OPEN;
     }
 
     private send(obj) {
+        this.sendRaw(JSON.stringify(obj));
+    }
+
+    /** Send an already serialized message (used for broadcasts that are serialized once). */
+    sendRaw(text: string) {
         try{
-            if (this.ws.OPEN) {
-                this.ws.send(JSON.stringify(obj));
+            // Note: ws.OPEN is the constant 1, the actual socket state is readyState.
+            if (this.ws.readyState === WebSocket.OPEN) {
+                this.ws.send(text);
             }
         }catch(e){}
     }

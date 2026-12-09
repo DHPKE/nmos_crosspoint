@@ -14,6 +14,8 @@ This tool is tested against a lot of devices and now stable and performant with 
 - Connection to Companion (Beta)
 - Managing of all Multicast adresses (Beta)
 - Reconnect on flow changes
+- Presets (absolute / relative) with live tally, preview (diff), smart recall, import / export
+- SKAARHOJ Raw Panel integration: use any SKAARHOJ panel as an XY router panel
 
 ## Planned features
 
@@ -82,6 +84,49 @@ There are plans to see the whole network topology and handle lots of these thing
 
 Unfortunately, some devices do not present their NMOS API on all interfaces. So for best compatibility, NMOS Crosspoint and the API should be present in all networks. If the NMOS Registry is configured manually in the devices, one can also use routing.
 
+## Presets
+
+Presets are stored on the server (`state/presets.json`) and shared by every operator.
+
+- **Absolute** presets capture the source of *every* receiver (including disconnected ones). Recalling re-asserts the whole routing.
+- **Relative** presets capture only the receivers that are currently *prepared* (staged, not taken). Recalling changes just those.
+- Presets reference stable NMOS ids, not crosspoint numbers, so they survive renumbering. Anything that no longer exists is reported, never silently dropped.
+- **Recall only switches what differs.** Receivers that already carry the stored source are not PATCHed again (no needless re-activation). *Force recall all* in the preview re-sends everything.
+- **Preview** shows exactly what a recall would change: now -> after, and what can not be resolved.
+- **Active tally**: a preset is marked *active* while the live routing matches it completely. The same tally lights the preset buttons on Raw Panels.
+- **Update** stores the current routing into an existing preset, **Duplicate**, **Rename**, **Export / Import** (JSON, merge or replace).
+
+## SKAARHOJ Raw Panel
+
+Any panel that speaks the [SKAARHOJ Raw Panel](https://www.skaarhoj.com/raw-panel) protocol (ASCII V1) can be used as a Videohub style XY router panel: SKAARHOJ panels, Stream Deck / X-keys behind a SKAARHOJ Blue Pill, or the free Raw Panel emulator. Configure panels on the **Panels** page.
+
+| Button | Function |
+|---|---|
+| Destination buttons | select the destination. Display: destination name and what is routed to it |
+| Source buttons | *Direct*: route to the selected destination. *Take*: arm the source (blinks), press again or TAKE to commit. Green = currently routed to the selected destination (tally) |
+| Page up / down | page through destinations / sources if there are more than buttons |
+| Take / Clear | commit / drop an armed source (take mode) |
+| Disconnect | disconnect the selected destination (armed in take mode) |
+| Preset buttons | recall a preset; lit while the preset is active |
+
+- **Connection**: *Connect to panel* (Raw Panel server mode, the default on Blue Pill and recommended on UniSketch, TCP 9923) or *Panel connects here* (UniSketch Raw Panel client mode; set a listen port, the panel is matched by IP).
+- Blue Pill panels must have their Raw Panel protocol mode set to **ASCII** or **Auto**.
+- **Level**: route whole devices (all flows, paired by type) or only video / audio / data.
+- Source and destination banks are filled **automatically** with all visible devices (by crosspoint number), or with an explicit ordered list of devices.
+- Find HWC numbers by pressing buttons on the connected panel and watching *Last trigger*. *Identify* blinks every mapped button.
+- Feedback is diffed per button, only changed LEDs / displays are sent; the panel is repainted on reconnect and when it wakes from sleep. The link is supervised with `HeartBeatTimer` and `ping` / `ack`.
+- Configuration is stored in `state/rawpanels.json`.
+
+## Connection tuning
+
+Optional values in `config/settings.json` under `nmos`:
+
+| Key | Default | |
+|---|---|---|
+| `connectConcurrency` | 16 | max. parallel IS-05 PATCHes for one salvo / preset |
+| `patchTimeout` | 10000 | ms per IS-05 PATCH (was a fixed 30 s) |
+| `manifestTimeout` | 5000 | ms for fetching a sender's SDP |
+
 ## How it works
 
 ```mermaid
@@ -110,6 +155,13 @@ Will start one Docker Container with a live updating Node Server.
 For both folders, `/ui` and `/server` you could also run `npm install` and `npm run dev` for a local development session. 
 
 In development mode it is extremely usefull for debugging as you can nearly live modify patch commands and the interpretation of NMOS data. under `http://<ip:port>/debug` you can see the full live updating crosspoint and NMOS data. Under `http://<ip:port>/log` there is lots of usefull data while making connections.
+
+## Tests
+
+```shell
+cd ./server
+npm test     # compiles and runs the connection engine, preset and Raw Panel tests (incl. a simulated panel over TCP)
+```
 
 ## Standalone
 
