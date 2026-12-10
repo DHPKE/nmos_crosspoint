@@ -96,10 +96,10 @@ The registry is a child process of NMOS Crosspoint. Everything is set on the **S
 | Label, registration expiry, paging limit, logging level | | |
 
 - **Supervision**: the registry is health-checked every 5 s and restarted automatically (with back-off) when it exits or stops answering. It keeps a stable registry id across restarts. Its output is shown on the Settings page.
-- **Discoverability watchdog**: NMOS Crosspoint checks over mDNS that the registry's `_nmos-register._tcp` advertisement is really visible on the network (shown on the Settings page). nmos-cpp advertises only once at startup, so if the mDNS responder was not ready or restarted, the registry is restarted to advertise again (at most once a minute). In the Docker image the entrypoint also waits until Avahi is fully started before NMOS Crosspoint starts the registry.
+- **Discoverability watchdog**: NMOS Crosspoint checks over mDNS that the registry's `_nmos-register._tcp` advertisement is really visible on the network (shown on the Settings page). nmos-cpp advertises only once at startup, so if the mDNS responder was not ready or restarted, the registry is restarted to advertise again (at most once a minute, at most 3 times until it is seen again; then the Settings page says it is not discoverable). Off with `NMOS_DNSSD=false`. In the Docker image the entrypoint also waits until Avahi is fully started before NMOS Crosspoint starts the registry.
 - **Direct connection**: the crosspoint connects to the integrated registry on its local address, never through DNS-SD discovery of itself.
 - Settings are stored in `state/registry.json`; `settings.json` → `integratedRegistry` only provides first-run defaults.
-- Without Docker, install nmos-cpp and set the path of `nmos-cpp-registry` on the Settings page (or `NMOS_REGISTRY_BINARY`). DNS-SD needs an mDNS responder (Avahi on Linux, Bonjour on macOS).
+- Without Docker, install nmos-cpp and set the path of `nmos-cpp-registry` on the Settings page (or `NMOS_REGISTRY_BINARY`). DNS-SD needs an mDNS responder (Avahi on Linux, Bonjour on macOS). If the binary is not found, NMOS Crosspoint falls back to the static and mDNS discovered registries.
 
 ## Routing reliability
 
@@ -110,7 +110,7 @@ The registry is a child process of NMOS Crosspoint. Everything is set on the **S
 - **Dead connection detection**: registry websockets are pinged every 10 s; half-open connections are dropped and re-subscribed (1 s → 10 s back-off).
 - Sender SDP / parameter fetches are retried once on network errors (devices are briefly busy e.g. while re-registering).
 - **One connection per device at a time**: connections to the same device (IS-05 control host) run strictly one after another, different devices in parallel. This holds across salvos, presets, panels and concurrent operators. Interleaving several connections on one device hung the nmos-cpp example node in testing; serialized, 200 of 200 connections succeeded at about 12 ms each.
-- **Fail fast**: once a device does not answer during a salvo, its remaining connections in that salvo fail immediately ("device not responding") instead of each waiting for its own timeout.
+- **Fail fast**: once a receiver device's control endpoint does not answer during a salvo, its remaining connections in that salvo fail immediately ("device not responding") instead of each waiting for its own timeout.
 - **No connection pile-up**: HTTP to devices uses no keep-alive and at most `maxConnectionsPerDevice` (4) sockets per device. With Node's default keep-alive, testing left 154 idle connections open to a single device until it stopped answering.
 
 ## Just run it !

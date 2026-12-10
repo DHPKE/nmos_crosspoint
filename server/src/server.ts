@@ -144,7 +144,9 @@ if (process.env.NMOS_INTEGRATED_REGISTRY === "false") {
 
 function applyIntegratedRegistryTarget(){
     let s = integratedRegistry.getSettings();
-    if (s.enabled) {
+    // Not installed (e.g. running without Docker): fall back to static / mDNS registries
+    // instead of connecting to nothing.
+    if (s.enabled && integratedRegistry.getStatus().state !== "not_installed") {
         let ep = integratedRegistry.getLocalEndpoint();
         // Must run in the same tick as the connector constructor, before static registries
         // are added, so an exclusive integrated registry is never mixed with others.
@@ -181,7 +183,10 @@ integratedRegistry.advertisementProbe = (port:number) => new Promise((resolve) =
         resolve(false);
     }
 });
+// Follow registry state: e.g. "not_installed" falls back to static / mDNS registries.
+integratedRegistry.on("state", () => applyIntegratedRegistryTarget());
 integratedRegistry.start();
+applyIntegratedRegistryTarget();
 
 let shuttingDown = false;
 function shutdown(signal:string){

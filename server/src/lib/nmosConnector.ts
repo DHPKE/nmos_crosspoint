@@ -166,6 +166,9 @@ export class NmosRegistryConnector {
         if (prev && endpoint && prev.ip == endpoint.ip && prev.port == endpoint.port && prev.exclusive == endpoint.exclusive) {
             return;
         }
+        if (!prev && !endpoint) {
+            return; // already using static / mDNS registries
+        }
         if (prev) {
             this.removeRegistry(prev.ip, prev.port);
         }

@@ -460,7 +460,9 @@ export async function mapLimit<T, R>(items:T[], limit:number, fn:(item:T)=>Promi
                 return Promise.reject(deadResult());
             }
             return this.executeConnectionNow(src, dst, senderInfoCache).catch((e:any) => {
-                if(salvo && e && e.detail && /Receiver Control unreachable|did not answer|timeout/i.test(e.detail.message || "")){
+                // Only the receiver's own control endpoint being unreachable marks this device dead.
+                // A timeout while reading a *sender* (another device) must not fail it.
+                if(salvo && e && e.detail && /^Receiver Control unreachable/.test(e.detail.message || "")){
                     salvo.dead.add(key);
                 }
                 throw e;

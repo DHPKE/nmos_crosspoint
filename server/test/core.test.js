@@ -585,3 +585,91 @@ test("advertisement watchdog: visible -> ok; missing twice -> one restart", asyn
         process.chdir(old);
     }
 });
+
+test("a slow sender device does not fail other connections to the receiver device", async () => {
+    const { NmosRegistryConnector } = require("../dist/lib/nmosConnector");
+    let e = engine(makeState());
+    let saved = NmosRegistryConnector.instance;
+    NmosRegistryConnector.instance = { getDeviceQueueKey: () => "host:monitor:80" };
+    let calls = 0;
+    e.executeConnectionNow = async (src, dst) => {
+        calls++;
+        if (calls === 1) throw { src, dst, status: "failed", detail: { message: "Can not read transport parameters of websocket sender: timeout of 5000ms exceeded" } };
+        return { src, dst, status: "ok" };
+    };
+    try {
+        let salvo = { dead: new Set() };
+        let res = await Promise.allSettled([1, 2, 3].map((i) => e.executeConnection({ id: "nmos_s" + i }, { id: "nmos_r" + i }, undefined, salvo)));
+        assert.deepEqual(res.map((r) => r.status), ["rejected", "fulfilled", "fulfilled"]);
+        assert.equal(salvo.dead.size, 0);
+    } finally {
+        NmosRegistryConnector.instance = saved;
+    }
+});
+
+test("advertisement watchdog gives up after the restart cap when advertising is impossible", async () => {
+    const { IntegratedRegistry } = require("../dist/lib/registry/integratedRegistry");
+    IntegratedRegistry.HEALTH_INTERVAL_MS = 100;
+    IntegratedRegistry.ADVERTISEMENT_RETRY_DELAY_MS = 20;
+    IntegratedRegistry.ADVERTISEMENT_CHECK_DELAY_MS = 60;
+    IntegratedRegistry.ADVERTISEMENT_RETRY_MS = 0;
+    IntegratedRegistry.ADVERTISEMENT_MAX_RESTARTS = 2;
+    let old = process.cwd();
+    process.chdir(fs.mkdtempSync(path.join(os.tmpdir(), "xp-reg-")));
+    let reg = new IntegratedRegistry({ binary: path.join(__dirname, "fixtures", "fake-registry.js"), httpPort: await freePort() });
+    reg.advertisementProbe = async () => false; // never visible
+    try {
+        reg.start();
+        await waitFor(() => /not discoverable/.test(reg.getStatus().message), 15000);
+        let restarts = reg.getStatus().restarts;
+        assert.equal(restarts, 2);
+        await new Promise((r) => setTimeout(r, 800));
+        assert.equal(reg.getStatus().restarts, restarts, "no more restarts after giving up");
+        assert.equal(reg.getStatus().state, "running", "registry keeps serving");
+        assert.equal(reg.getStatus().advertised, false);
+    } finally {
+        await reg.stop();
+        IntegratedRegistry.ADVERTISEMENT_MAX_RESTARTS = 3;
+        IntegratedRegistry.ADVERTISEMENT_RETRY_MS = 60000;
+        process.chdir(old);
+    }
+});
+
+test("NMOS_DNSSD=false disables the advertisement watchdog", async () => {
+    const { IntegratedRegistry } = require("../dist/lib/registry/integratedRegistry");
+    IntegratedRegistry.HEALTH_INTERVAL_MS = 100;
+    IntegratedRegistry.ADVERTISEMENT_CHECK_DELAY_MS = 50;
+    let old = process.cwd();
+    process.chdir(fs.mkdtempSync(path.join(os.tmpdir(), "xp-reg-")));
+    process.env.NMOS_DNSSD = "false";
+    let probes = 0;
+    let reg = new IntegratedRegistry({ binary: path.join(__dirname, "fixtures", "fake-registry.js"), httpPort: await freePort() });
+    reg.advertisementProbe = async () => { probes++; return false; };
+    try {
+        reg.start();
+        await waitFor(() => reg.getStatus().state === "running");
+        await new Promise((r) => setTimeout(r, 500));
+        assert.equal(probes, 0);
+        assert.equal(reg.getStatus().restarts, 0);
+        assert.equal(reg.getStatus().advertised, null);
+    } finally {
+        delete process.env.NMOS_DNSSD;
+        await reg.stop();
+        process.chdir(old);
+    }
+});
+
+test("missing registry binary falls back to static / mDNS registries", () => {
+    const { NmosRegistryConnector } = require("../dist/lib/nmosConnector");
+    let c = Object.create(NmosRegistryConnector.prototype);
+    let added = [];
+    c.integrated = { ip: "127.0.0.1", port: 8010, exclusive: true };
+    c.settings = { staticNmosRegistries: [{ ip: "10.1.1.201", port: 80, priority: 10, domain: "" }] };
+    c.removeRegistry = () => {};
+    c.addRegistry = (r) => added.push(r.ip + ":" + r.port);
+    c.updateSyncConnectionState = () => {};
+    c.setIntegratedRegistry(null);
+    assert.deepEqual(added, ["10.1.1.201:80"]);
+    c.setIntegratedRegistry(null); // repeated state events: no churn
+    assert.deepEqual(added, ["10.1.1.201:80"]);
+});

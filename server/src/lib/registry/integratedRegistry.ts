@@ -255,6 +255,8 @@ export class IntegratedRegistry extends EventEmitter {
     /** Delay before restarting after a failed DNS-SD advertisement, and minimum interval. */
     static ADVERTISEMENT_RETRY_DELAY_MS = 3000;
     static ADVERTISEMENT_RETRY_MS = 60000;
+    /** Re-advertising restarts without the advertisement being seen in between. */
+    static ADVERTISEMENT_MAX_RESTARTS = 3;
     /** First advertisement check after the registry is running, then the interval. */
     static ADVERTISEMENT_CHECK_DELAY_MS = 5000;
     static ADVERTISEMENT_CHECK_INTERVAL_MS = 60000;
@@ -333,7 +335,7 @@ export class IntegratedRegistry extends EventEmitter {
         if (!binary) {
             this.setState(
                 "not_installed",
-                "nmos-cpp-registry not found. Use the NMOS Crosspoint Docker image, install nmos-cpp or set the path."
+                "nmos-cpp-registry not found (use the NMOS Crosspoint Docker image, install nmos-cpp or set the path). Using static and mDNS discovered registries instead."
             );
             return;
         }
@@ -448,6 +450,10 @@ export class IntegratedRegistry extends EventEmitter {
     }
 
     async restart(reason: string) {
+        if (reason !== "DNS-SD advertisement failed") {
+            this.advertisementRestarts = 0;
+            this.advertisementGaveUp = false;
+        }
         SyncLog.log("info", "Registry", "Restarting integrated registry: " + reason, null);
         this.setState("restarting", "Restarting: " + reason);
         await this.stop();
@@ -573,6 +579,9 @@ export class IntegratedRegistry extends EventEmitter {
 
     private lastAdvertisementRestart = 0;
     private advertisementTimer: NodeJS.Timeout | null = null;
+    /** Restarts made to re-advertise since the advertisement was last seen. */
+    private advertisementRestarts = 0;
+    private advertisementGaveUp = false;
 
     /**
      * nmos-cpp registers its DNS-SD advertisement once at startup and does not retry. If the
@@ -580,7 +589,19 @@ export class IntegratedRegistry extends EventEmitter {
      * registry. Restart the registry once to advertise again (at most once a minute).
      */
     private onAdvertisementFailed() {
-        if (this.advertisementTimer || this.stopping) {
+        if (this.advertisementTimer || this.stopping || !this.advertisementEnabled()) {
+            return;
+        }
+        if (this.advertisementRestarts >= IntegratedRegistry.ADVERTISEMENT_MAX_RESTARTS) {
+            // Advertising is apparently impossible (no mDNS responder, multicast blocked).
+            // Restarting again would only drop every registration once a minute.
+            if (!this.advertisementGaveUp) {
+                this.advertisementGaveUp = true;
+                this.status.advertised = false;
+                this.status.message = "Running, but not discoverable via mDNS: is an mDNS responder (Avahi) running and multicast allowed? Devices need the registry address configured.";
+                SyncLog.log("error", "Registry", "Integrated registry still not discoverable after " + this.advertisementRestarts + " restarts, giving up re-advertising until it becomes visible again.", null);
+                this.scheduleSync();
+            }
             return;
         }
         if (Date.now() - this.lastAdvertisementRestart < IntegratedRegistry.ADVERTISEMENT_RETRY_MS) {
@@ -589,16 +610,22 @@ export class IntegratedRegistry extends EventEmitter {
         this.advertisementTimer = setTimeout(() => {
             this.advertisementTimer = null;
             this.lastAdvertisementRestart = Date.now();
-            SyncLog.log("warning", "Registry", "DNS-SD advertisement of the integrated registry failed, restarting it to advertise again.", null);
+            this.advertisementRestarts++;
+            SyncLog.log("warning", "Registry", "DNS-SD advertisement of the integrated registry failed, restarting it to advertise again (" + this.advertisementRestarts + "/" + IntegratedRegistry.ADVERTISEMENT_MAX_RESTARTS + ").", null);
             this.restart("DNS-SD advertisement failed");
         }, IntegratedRegistry.ADVERTISEMENT_RETRY_DELAY_MS);
+    }
+
+    /** DNS-SD can be turned off (NMOS_DNSSD=false): then nothing is checked or re-advertised. */
+    private advertisementEnabled() {
+        return process.env.NMOS_DNSSD !== "false";
     }
 
     private scheduleAdvertisementCheck(delay: number) {
         if (this.advertisementCheckTimer) {
             clearTimeout(this.advertisementCheckTimer);
         }
-        if (!this.advertisementProbe || this.settings.domain !== "local") {
+        if (!this.advertisementProbe || this.settings.domain !== "local" || !this.advertisementEnabled()) {
             this.status.advertised = null; // unicast DNS-SD or no probe: not checkable here
             return;
         }
@@ -626,6 +653,11 @@ export class IntegratedRegistry extends EventEmitter {
         }
         if (seen) {
             this.advertisementMisses = 0;
+            this.advertisementRestarts = 0;
+            if (this.advertisementGaveUp) {
+                this.advertisementGaveUp = false;
+                this.status.message = "Running.";
+            }
             if (this.status.advertised !== true) {
                 this.status.advertised = true;
                 this.scheduleSync();
