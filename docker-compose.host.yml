@@ -1,0 +1,39 @@
+# Quick start on a single Linux host with host networking (no macvlan setup needed):
+#
+#   docker compose -f docker-compose.host.yml up -d
+#
+# - NMOS Crosspoint UI:      http://<host>:80
+# - NMOS registry (nmos-cpp): http://<host>:8010  (Query/Registration API, Web GUI)
+#                            ws query port 8011, MQTT broker 1883
+# Devices find the registry via mDNS (_nmos-register._tcp) on the host's networks, or set
+# <host>:8010 as registry in the device. Host networking only works properly on Linux;
+# on Docker Desktop (macOS / Windows) mDNS will not reach the LAN.
+
+services:
+
+  nmos-registry:
+    image: rhastie/nmos-cpp:latest
+    container_name: nmos-registry
+    hostname: nmos-registry
+    restart: unless-stopped
+    network_mode: host
+    environment:
+    - RUN_NODE=FALSE
+    volumes:
+    - "./registry/registry.host.json:/home/registry.json"
+    - "./registry/container-config:/home/container-config"
+
+  nmos-crosspoint:
+    build:
+      context: './'
+    container_name: nmos-crosspoint
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+    - nmos-registry
+    environment:
+    # Overrides "staticNmosRegistries" from config/settings.json (host:port[:priority], comma separated)
+    - NMOS_STATIC_REGISTRIES=127.0.0.1:8010
+    volumes:
+    - "./server/config:/nmos-crosspoint/server/config"
+    - "./server/state:/nmos-crosspoint/server/state"

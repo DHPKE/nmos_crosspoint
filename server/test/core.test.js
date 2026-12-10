@@ -337,3 +337,18 @@ test("raw panel manager: client mode panel (UniSketch) connects to us and gets a
         process.chdir(old);
     }
 });
+
+test("NMOS_STATIC_REGISTRIES parsing", () => {
+    const { parseRegistryList, parseSettings } = require("../dist/lib/parseSettings");
+    assert.deepEqual(parseRegistryList("127.0.0.1:8010, nmos-registry:80:5, bad, x:99999"), [
+        { ip: "127.0.0.1", port: 8010, priority: 10, domain: "" },
+        { ip: "nmos-registry", port: 80, priority: 5, domain: "" },
+    ]);
+    process.env.NMOS_STATIC_REGISTRIES = "10.0.0.5:8010";
+    try {
+        let s = parseSettings({ staticNmosRegistries: [{ ip: "1.2.3.4", port: 80, priority: 1, domain: "" }] });
+        assert.deepEqual(s.staticNmosRegistries, [{ ip: "10.0.0.5", port: 8010, priority: 10, domain: "" }]);
+    } finally {
+        delete process.env.NMOS_STATIC_REGISTRIES;
+    }
+});

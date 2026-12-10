@@ -2,13 +2,39 @@ version: '3.6'
 
 services:
 
-  # Create NMOS Registry/Controller container instance
+  # Bundled NMOS registry (IS-04 Registration + Query API, nmos-cpp, same image as Easy-NMOS).
+  # Devices register here (DNS-SD / mDNS advertisement or manual registry IP), NMOS Crosspoint
+  # reads from its Query API. To use an existing registry instead, start only the crosspoint:
+  #   docker compose up -d --no-deps nmos-crosspoint
+  nmos-registry:
+    image: rhastie/nmos-cpp:latest
+    container_name: nmos-registry
+    hostname: nmos-registry
+    domainname: local
+    restart: unless-stopped
+    environment:
+    - RUN_NODE=FALSE
+    volumes:
+    - "./registry/registry.json:/home/registry.json"
+    - "./registry/container-config:/home/container-config"
+    networks:
+#      oob:
+#        ipv4_address: '10.1.0.201'
+      amber:
+        # matches the default "staticNmosRegistries" entry in server/config_example/settings.json
+        ipv4_address: '10.1.1.201'
+#      blue:
+#        ipv4_address: '10.12.0.201'
+
   nmos-crosspoint:
     build: 
       context: './'
     container_name: nmos-crosspoint_v2
     hostname: nmos-crosspoint_v2
     domainname: local
+    restart: unless-stopped
+    depends_on:
+    - nmos-registry
     ports:
     - "80:80"
     # Only needed if SKAARHOJ UniSketch panels connect to this server (Raw Panel client mode),
@@ -33,6 +59,8 @@ services:
     container_name: nmos-crosspoint-dev
     hostname: nmos-crosspoint-dev
     domainname: local
+    depends_on:
+    - nmos-registry
     ports:
     - "80:80"
     - "5137:5137"

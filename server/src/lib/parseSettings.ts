@@ -1,4 +1,36 @@
+/**
+ * Parse "host:port[:priority], host:port[:priority]" (e.g. from NMOS_STATIC_REGISTRIES)
+ * into staticNmosRegistries entries. Invalid entries are ignored.
+ */
+export function parseRegistryList(value:string){
+    let list = [];
+    for(let part of (value || "").split(",")){
+        let p = part.trim();
+        if(!p){
+            continue;
+        }
+        let m = /^([^:\s]+):(\d{1,5})(?::(\d+))?$/.exec(p);
+        if(!m){
+            continue;
+        }
+        let port = parseInt(m[2]);
+        if(port < 1 || port > 65535){
+            continue;
+        }
+        list.push({ip:m[1], port:port, priority:m[3] ? parseInt(m[3]) : 10, domain:""});
+    }
+    return list;
+}
+
 export function parseSettings(settings:any){
+
+    // Environment override, used by the bundled registry compose files.
+    if(process.env.NMOS_STATIC_REGISTRIES){
+        settings.staticNmosRegistries = parseRegistryList(process.env.NMOS_STATIC_REGISTRIES);
+    }
+    if(!Array.isArray(settings.staticNmosRegistries)){
+        settings.staticNmosRegistries = [];
+    }
 
 
     if(!settings.hasOwnProperty("reconnectOnSdpChanges")){

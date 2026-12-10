@@ -2,6 +2,8 @@
 
 
 ### Version 2.1.0 ( no release yet )
+- Bundled NMOS registry (nmos-cpp, `rhastie/nmos-cpp` like Easy-NMOS) in `docker-compose.yml` (macvlan) and new `docker-compose.host.yml` (host networking quick start), with embedded MQTT broker
+- `NMOS_STATIC_REGISTRIES` environment variable overrides `staticNmosRegistries`
 - SKAARHOJ Raw Panel integration (ASCII V1, server and client mode): XY routing with paging, direct / take mode, routing level, preset buttons with tally, display labels, Panels configuration page
 - Presets: recall only switches receivers that differ (force option), preview (diff), active preset tally, update, duplicate, rename, import / export, atomic save, readable source labels
 - Connection engine: devices indexed once per request, SDP fetched once per sender per salvo, bounded parallel PATCHes, configurable timeouts (`nmos.connectConcurrency`, `nmos.patchTimeout`, `nmos.manifestTimeout`)

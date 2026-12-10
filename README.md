@@ -39,9 +39,7 @@ This tool is tested against a lot of devices and now stable and performant with 
 
 ## Dependencies
 
-This tool needs a working NMOS Registry running in the network. We test against [nmos-cpp](https://github.com/sony/nmos-cpp) in a docker container.
-
-To get one up and running, you can use the one provided by rhastie: [https://github.com/rhastie/build-nmos-cpp](https://github.com/rhastie/build-nmos-cpp)
+This tool needs an NMOS Registry (IS-04). **One is bundled**: the Docker Compose files start [nmos-cpp](https://github.com/sony/nmos-cpp) (image `rhastie/nmos-cpp`, the same registry Easy-NMOS uses) next to NMOS Crosspoint. An existing registry in the network works just as well (see below).
 
 ## Configuration
 
@@ -54,14 +52,50 @@ There is a Bug with Authentification which does not allow unauthentificated acce
 
 ## Installation
 
-The simplest way to get NMOS Crosspoint up and running is to use Docker Compose.
+The simplest way to get NMOS Crosspoint up and running is Docker Compose. First create the configuration:
 
-Make sure to change `docker-compose.yml` for your environment.
 ```shell
-docker-compose up
+cp -r server/config_example server/config
+mkdir -p server/state
 ```
-This will create and start one Docker Container with a node express server.
-Just point your Browser to the IP of the created Docker Container at port 80
+
+### With the bundled registry (macvlan, production)
+
+`docker-compose.yml` gives the registry and NMOS Crosspoint their own IP addresses in the media network (macvlan). Change the parent interface, subnet and IPs for your environment. The registry IP (`10.1.1.201`, port 80) matches the default `staticNmosRegistries` entry in `settings.json`.
+
+```shell
+docker compose up -d
+```
+
+| Service | Address |
+|---|---|
+| NMOS Crosspoint UI | `http://10.1.1.120` |
+| NMOS registry (Registration / Query API, nmos-cpp web GUI) | `http://10.1.1.201` (query websocket port 81) |
+| MQTT broker for NMOS MQTT transport (IS-05 / IS-07) | `10.1.1.201:1883` |
+
+### Quick start on one Linux host (host networking)
+
+No macvlan needed, everything uses the host's interfaces:
+
+```shell
+docker compose -f docker-compose.host.yml up -d
+```
+
+UI on `http://<host>`, registry on `http://<host>:8010` (websocket 8011, MQTT 1883). The crosspoint is pointed to the registry with the environment variable `NMOS_STATIC_REGISTRIES=127.0.0.1:8010`. Host networking only works properly on Linux; on Docker Desktop (macOS / Windows) mDNS does not reach the LAN, so set the registry address in the devices manually.
+
+### Using an existing registry
+
+Start only the crosspoint and set the registry in `server/config/settings.json` (`staticNmosRegistries`) or via `NMOS_STATIC_REGISTRIES`; registries advertised via mDNS are found automatically.
+
+```shell
+docker compose up -d --no-deps nmos-crosspoint
+```
+
+### How devices find the registry
+
+- **mDNS / DNS-SD**: the registry advertises `_nmos-register._tcp` with priority 10 (production range 0-99) in the networks it is attached to. Most devices pick it up automatically.
+- **Unicast DNS-SD or manual**: in managed networks, configure the registry address in the devices or add DNS-SD records to your DNS.
+- Registry settings: `registry/registry.json` (macvlan) / `registry/registry.host.json` (host networking), MQTT broker: `registry/container-config`.
 
 ## Just run it !
 

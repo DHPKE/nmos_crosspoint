@@ -1,0 +1,6 @@
+# Read by the rhastie/nmos-cpp entrypoint (mounted as /home/container-config).
+# Embedded Mosquitto broker for NMOS MQTT transport (IS-05 / IS-07 over MQTT).
+run_mqtt=TRUE
+mqtt_port=1883
+# Write registry output to the console (docker logs) instead of files inside the container.
+log_output=FALSE
