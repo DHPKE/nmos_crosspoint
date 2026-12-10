@@ -352,3 +352,140 @@ test("NMOS_STATIC_REGISTRIES parsing", () => {
         delete process.env.NMOS_STATIC_REGISTRIES;
     }
 });
+
+// ---------------------------------------------------------------- integrated registry
+
+test("registry settings validation and nmos-cpp config generation", () => {
+    const { validateRegistrySettings, buildNmosCppConfig, defaultRegistrySettings } = require("../dist/lib/registry/integratedRegistry");
+    let s = validateRegistrySettings({ httpPort: "9000", hostAddresses: "10.0.0.5, 10.1.0.5", priority: 20, domain: "" });
+    assert.equal(s.httpPort, 9000);
+    assert.deepEqual(s.hostAddresses, ["10.0.0.5", "10.1.0.5"]);
+    assert.equal(s.domain, "local");
+    let cfg = buildNmosCppConfig(s, "seed-1");
+    assert.equal(cfg.http_port, 9000);
+    assert.equal(cfg.query_ws_port, 9001);
+    assert.equal(cfg.host_address, "10.0.0.5");
+    assert.equal(cfg.pri, 20);
+    assert.equal(cfg.seed_id, "seed-1");
+    assert.equal(cfg.server_address, undefined);
+    assert.throws(() => validateRegistrySettings({ hostAddress: "10.0.0.300" }), /valid IPv4/);
+    assert.throws(() => validateRegistrySettings({ httpPort: 9000, queryWsPort: 9000 }), /must differ/);
+    assert.equal(defaultRegistrySettings().exclusive, true);
+});
+
+async function freePort() {
+    return new Promise((res) => { let s = net.createServer(); s.listen(0, "127.0.0.1", () => { let p = s.address().port; s.close(() => res(p)); }); });
+}
+async function waitFor(fn, ms = 8000) {
+    let t = Date.now();
+    while (Date.now() - t < ms) { if (await fn()) return true; await new Promise((r) => setTimeout(r, 100)); }
+    throw new Error("condition not met in " + ms + " ms");
+}
+
+test("integrated registry is supervised: start, health, crash restart, settings change, stop", async () => {
+    const { IntegratedRegistry } = require("../dist/lib/registry/integratedRegistry");
+    IntegratedRegistry.HEALTH_INTERVAL_MS = 200;
+    let old = process.cwd();
+    let dir = fs.mkdtempSync(path.join(os.tmpdir(), "xp-reg-"));
+    process.chdir(dir);
+    let binary = path.join(__dirname, "fixtures", "fake-registry.js");
+    let port = await freePort();
+    let reg = new IntegratedRegistry({ binary, httpPort: port, bindAddress: "" });
+    try {
+        reg.start();
+        await waitFor(() => reg.getStatus().state === "running");
+        let st = reg.getStatus();
+        assert.equal(st.resources.nodes, 1);
+        assert.equal(st.ports.queryWs, port + 1);
+        assert.match(st.log.join("\n"), /fake registry/);
+        let seed = JSON.parse(fs.readFileSync("./state/registry.json")).seedId;
+        assert.ok(seed);
+
+        // crash -> automatic restart with the same seed id
+        let pid = st.pid;
+        process.kill(pid, "SIGKILL");
+        await waitFor(() => reg.getStatus().state === "running" && reg.getStatus().pid !== pid);
+        assert.equal(JSON.parse(fs.readFileSync("./state/nmos-registry-config.json")).seed_id, seed);
+
+        // settings change -> restart on the new port
+        let port2 = await freePort();
+        let changed = false;
+        reg.on("settingsChanged", () => (changed = true));
+        reg.update({ httpPort: port2 });
+        assert.ok(changed);
+        await waitFor(() => reg.getStatus().state === "running" && reg.getStatus().ports.http === port2);
+        assert.deepEqual(reg.getLocalEndpoint(), { ip: "127.0.0.1", port: port2 });
+
+        // invalid settings are rejected and do not touch the running registry
+        assert.throws(() => reg.update({ bindAddress: "nope" }));
+        assert.equal(reg.getSettings().httpPort, port2);
+    } finally {
+        await reg.stop();
+        process.chdir(old);
+    }
+    assert.equal(reg.getStatus().state, "stopped");
+});
+
+test("integrated registry reports a missing binary instead of crashing", () => {
+    const { IntegratedRegistry } = require("../dist/lib/registry/integratedRegistry");
+    let old = process.cwd();
+    process.chdir(fs.mkdtempSync(path.join(os.tmpdir(), "xp-reg-")));
+    let saved = process.env.NMOS_REGISTRY_BINARY;
+    delete process.env.NMOS_REGISTRY_BINARY;
+    try {
+        let reg = new IntegratedRegistry({ binary: "/nonexistent/nmos-cpp-registry" });
+        reg.start();
+        // only valid if no real registry is installed in a default location on this machine
+        if (!fs.existsSync("/usr/local/bin/nmos-cpp-registry") && !fs.existsSync("/home/nmos-cpp-registry")) {
+            assert.equal(reg.getStatus().state, "not_installed");
+        }
+    } finally {
+        if (saved) process.env.NMOS_REGISTRY_BINARY = saved;
+        process.chdir(old);
+    }
+});
+
+test("registry resync removes stale resources of that subscription only", () => {
+    const { NmosRegistryConnector } = require("../dist/lib/nmosConnector");
+    let c = Object.create(NmosRegistryConnector.prototype);
+    c.nmosState = { nodes: {}, devices: {}, sources: {}, senders: {}, receivers: {}, flows: {}, senderActiveData: {}, channelmapping: {}, sendersManifestDetail: {} };
+    c.subscriptionPaths = {};
+    c.registryVersionList = ["v1.3", "v1.2"];
+    c.syncNmos = { setState() {} };
+    c.updateCrosspoint = () => {};
+    c.updateNewNmosItemTimer = null;
+    let msg = (paths, removed = []) => ({
+        grain: { topic: "/nodes/", data: [...paths.map((p) => ({ path: p, pre: {}, post: { id: p, version: "1" } })), ...removed.map((p) => ({ path: p, pre: {} }))] },
+    });
+    const A = "http://127.0.0.1:8010", B = "http://10.0.0.9:80";
+    c.updateState(msg(["n1", "n2"]), "v1.3", A + "_/nodes_v1.3", A, true);
+    c.updateState(msg(["n9"]), "v1.3", B + "_/nodes_v1.3", B, true);
+    assert.deepEqual(Object.keys(c.nmosState.nodes).sort(), ["n1", "n2", "n9"]);
+    // registry A restarted: its initial sync only contains n1 -> n2 is stale, n9 (other registry) stays
+    c.updateState(msg(["n1"]), "v1.3", A + "_/nodes_v1.3", A, true);
+    assert.deepEqual(Object.keys(c.nmosState.nodes).sort(), ["n1", "n9"]);
+    assert.equal(c.nmosState.nodes.n1._sourceRegistry, A);
+    // normal removal grain
+    c.updateState(msg([], ["n1"]), "v1.3", A + "_/nodes_v1.3", A, false);
+    assert.deepEqual(Object.keys(c.nmosState.nodes), ["n9"]);
+});
+
+test("presets skip offline endpoints with a warning and don't store offline receivers", () => {
+    inTempDir(() => {
+        PresetManager.instance = null;
+        let pm = new PresetManager();
+        let state = makeState();
+        let off = device("nmos_old", 11, "OLD MON", {}, { video: [flow("nmos_old_v", 1, "video")] });
+        off.available = false;
+        state.devices.push(off);
+        let p = pm.save("Show B", "absolute", state);
+        assert.ok(!p.connections.some((c) => c.destinationId === "nmos_old_v"));
+        // destination goes offline after saving
+        state.devices[2].available = false;
+        state.devices[2].receivers.video[0].connectedFlow = "nmos_cam2_v";
+        let r = pm.resolve(p.id, state, true);
+        assert.equal(r.multiple.length, 0);
+        assert.ok(r.warnings.every((w) => /offline/.test(w)));
+        assert.equal(pm.diff(p.id, state).entries[0].reason, "destination offline");
+    });
+});

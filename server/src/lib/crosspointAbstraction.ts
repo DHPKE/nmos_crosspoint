@@ -271,7 +271,10 @@ export async function mapLimit<T, R>(items:T[], limit:number, fn:(item:T)=>Promi
                     }
                     // A single explicit flow to flow route is always honoured; device level
                     // matching only pairs flows of the same type.
-                    if(single || srcFlow.type == dstFlow.type){
+                    let srcT = srcFlow.capabilities ? srcFlow.capabilities.transport : "";
+                    let dstT = dstFlow.capabilities ? dstFlow.capabilities.transport : "";
+                    let transportOk = !srcT || !dstT || srcT == dstT;
+                    if(single || (srcFlow.type == dstFlow.type && transportOk)){
                         match = srcFlow;
                         break;
                     }
@@ -617,7 +620,9 @@ export interface CrosspointConnectionSenderInfo {
     interfaces:any[],
     active:boolean,
     error:string,
-    transport:string
+    transport:string,
+    /** IS-05 active transport_params of the sender (non-RTP transports) */
+    transportParams?:any[]
 }
 
 export interface CrosspointShadowDevice {

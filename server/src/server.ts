@@ -22,6 +22,10 @@ import { SyncObject } from "./lib/SyncServer/syncObject";
 import { parseSettings } from "./lib/parseSettings";
 import { PresetManager } from "./lib/presets";
 import { RawPanelManager } from "./lib/rawPanel/rawPanelManager";
+import { IntegratedRegistry } from "./lib/registry/integratedRegistry";
+import * as http from "http";
+import * as https from "https";
+import axios from "axios";
 
 
 
@@ -32,6 +36,21 @@ const uiConfig = {
     }
 };
 
+
+// HTTP to NMOS devices and registries: no keep-alive, bounded sockets per host.
+// Node >= 19 keeps every connection alive by default. Bursts of parallel IS-05 requests then
+// leave dozens of idle connections open per device (154 to one node in testing), until the
+// device's small web server stops answering and routing times out. Embedded devices often
+// only allow a few connections.
+// maxSockets is per host, so it also limits parallel requests to one device: a salvo routes
+// many devices in parallel, but each device gets at most a few requests at a time (bursts of
+// parallel IS-05 activations hung the nmos-cpp example node for good in testing).
+// Configurable with settings.nmos.maxConnectionsPerDevice (default 4).
+function configureHttpAgents(perDevice:number){
+    axios.defaults.httpAgent = new http.Agent({ keepAlive: false, maxSockets: perDevice });
+    axios.defaults.httpsAgent = new https.Agent({ keepAlive: false, maxSockets: perDevice });
+}
+configureHttpAgents(4);
 
 const log = new SyncLog();
 SyncLog.log("info", "Process", "Server Startup.");
@@ -45,6 +64,10 @@ try {
     SyncLog.log("error", "Settings", "Error while reading file: ./config/settings.json", e);
     SyncLog.log("error", "Settings", "Can not run without Configuration...");
     process.exit();
+}
+
+if(settings.nmos && typeof settings.nmos.maxConnectionsPerDevice == "number" && settings.nmos.maxConnectionsPerDevice >= 1){
+    configureHttpAgents(Math.floor(settings.nmos.maxConnectionsPerDevice));
 }
 
 if(settings.hasOwnProperty("logOutput")){
@@ -113,6 +136,51 @@ const crosspoint = new CrosspointAbstraction(settings);
 const nmosConnector = new NmosRegistryConnector(settings);
 const presetManager = new PresetManager();
 
+// ---------------------------------------------------------------- integrated NMOS registry
+// nmos-cpp runs as a supervised child process; the crosspoint talks to it directly on its
+// local address. Settings come from the Settings page (state/registry.json), first-run
+// defaults from settings.json "integratedRegistry". NMOS_INTEGRATED_REGISTRY=false disables it.
+const integratedRegistry = new IntegratedRegistry(settings.integratedRegistry);
+if (process.env.NMOS_INTEGRATED_REGISTRY === "false") {
+    integratedRegistry.update({ enabled: false });
+}
+
+function applyIntegratedRegistryTarget(){
+    let s = integratedRegistry.getSettings();
+    if (s.enabled) {
+        let ep = integratedRegistry.getLocalEndpoint();
+        // Must run in the same tick as the connector constructor, before static registries
+        // are added, so an exclusive integrated registry is never mixed with others.
+        nmosConnector.setIntegratedRegistry({ ip: ep.ip, port: ep.port, exclusive: s.exclusive });
+    } else {
+        nmosConnector.setIntegratedRegistry(null);
+    }
+}
+applyIntegratedRegistryTarget();
+integratedRegistry.on("settingsChanged", () => applyIntegratedRegistryTarget());
+integratedRegistry.start();
+
+let shuttingDown = false;
+function shutdown(signal:string){
+    if (shuttingDown) return;
+    shuttingDown = true;
+    SyncLog.log("info", "Process", "Shutting down (" + signal + ").");
+    integratedRegistry.stop().finally(() => process.exit(0));
+    setTimeout(() => process.exit(0), 4000).unref();
+}
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("exit", () => integratedRegistry.killNow());
+
+// A routing server must not go down (taking the integrated registry with it) because one
+// timer callback threw. Log loudly and keep serving.
+process.on("uncaughtException", (e) => {
+    SyncLog.log("error", "Process", "Uncaught exception: " + (e && e.message), { stack: e && e.stack });
+});
+process.on("unhandledRejection", (e:any) => {
+    SyncLog.log("error", "Process", "Unhandled promise rejection: " + (e && e.message ? e.message : e), { stack: e && e.stack });
+});
+
 
 
 
@@ -120,6 +188,22 @@ server.addSyncObject("log","global",log);
 
 server.addSyncObject("nmos","global",nmosConnector.syncNmos);
 server.addSyncObject("nmosConnectionState","global",nmosConnector.syncConnectionState);
+server.addSyncObject("integratedRegistry","global",integratedRegistry.syncRegistry);
+
+// postData: partial IntegratedRegistrySettings. Validated, persisted, registry restarted if needed.
+server.addRoute("POST", "registrySettings","global", (client: WebsocketClient, query:string[], postData: any) => {
+    return new Promise((resolve, reject) => {
+        try{
+            resolve({message:200, data:integratedRegistry.update(postData)});
+        }catch(e){
+            reject({message:e.message});
+        }
+    });
+});
+
+server.addRoute("POST", "registryRestart","global", (client: WebsocketClient, query:string[], postData: any) => {
+    return integratedRegistry.restart("requested from UI").then(()=>({message:200}));
+});
 
 server.addSyncObject("crosspoint","global",crosspoint.syncCrosspoint);
 

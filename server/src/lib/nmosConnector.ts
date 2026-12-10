@@ -102,23 +102,13 @@ export class NmosRegistryConnector {
         // ----- dev cleanup
 
         
-        this.settings.staticNmosRegistries.forEach((staticRegistry) => {
-            try {
-                let registry: NmosRegistry = {
-                    ip: staticRegistry.ip,
-                    port: staticRegistry.port,
-                    priority: staticRegistry.priority,
-                    source: "static",
-                    domain: staticRegistry.domain,
-                };
-                this.addRegistry(registry);
-                SyncLog.log("info","NMOS Settings","Adding Static Registry: "+ JSON.stringify(staticRegistry) );
-            } catch (e) {
-                SyncLog.log("error","NMOS Settings","Can not add Static Registry: "+ JSON.stringify(staticRegistry) );
+        // Static registries are added after the integrated registry had a chance to claim
+        // exclusivity (see setIntegratedRegistry), so nothing is connected twice.
+        setImmediate(()=>{
+            if(!(this.integrated && this.integrated.exclusive)){
+                this.addStaticRegistries();
             }
         });
-    
-
 
         setTimeout(()=>{
             this.mdnsQuery();
@@ -150,6 +140,9 @@ export class NmosRegistryConnector {
     }
 
     private mdnsQuery() {
+        if (this.integrated && this.integrated.exclusive) {
+            return;
+        }
         MdnsService.query({
             questions: [
                 {
@@ -160,8 +153,91 @@ export class NmosRegistryConnector {
             ],
         });
     }
+    // Integrated registry (child process of this server), connected on its local address.
+    private integrated: { ip: string; port: number; exclusive: boolean } | null = null;
+
+    /**
+     * Point the crosspoint at the integrated registry. With exclusive=true every other registry
+     * (static or mDNS discovered) is dropped and ignored, so the routing state comes from exactly
+     * one source. Call with null to go back to static / mDNS registries.
+     */
+    setIntegratedRegistry(endpoint: { ip: string; port: number; exclusive: boolean } | null) {
+        let prev = this.integrated;
+        if (prev && endpoint && prev.ip == endpoint.ip && prev.port == endpoint.port && prev.exclusive == endpoint.exclusive) {
+            return;
+        }
+        if (prev) {
+            this.removeRegistry(prev.ip, prev.port);
+        }
+        this.integrated = endpoint ? { ...endpoint } : null;
+        if (endpoint) {
+            if (endpoint.exclusive) {
+                for (let r of [...this.nmosRegistryList]) {
+                    this.removeRegistry(r.ip, r.port);
+                }
+            }
+            this.addRegistry({ ip: endpoint.ip, port: endpoint.port, priority: -1, source: "integrated", domain: "" });
+        } else {
+            this.addStaticRegistries();
+        }
+        this.updateSyncConnectionState();
+    }
+
+    /** Close all subscriptions of a registry and drop the resources that came only from it. */
+    removeRegistry(ip: string, port: number) {
+        const url = "http://" + ip + ":" + port;
+        this.nmosRegistryList = this.nmosRegistryList.filter((r) => !(r.ip == ip && r.port == port));
+        this.stoppedRegistries.add(url);
+        for (let key of Object.keys(this.connections)) {
+            if (key.startsWith(url + "_")) {
+                this.closeSubscription(key);
+                delete this.connections[key];
+            }
+        }
+        let removed = 0;
+        for (let type of Object.keys(this.nmosState)) {
+            let group = this.nmosState[type];
+            for (let path of Object.keys(group)) {
+                if (group[path] && group[path]["_sourceRegistry"] == url) {
+                    delete group[path];
+                    removed++;
+                }
+            }
+        }
+        for (let key of Object.keys(this.subscriptionPaths)) {
+            if (key.startsWith(url + "_")) {
+                delete this.subscriptionPaths[key];
+            }
+        }
+        SyncLog.log("info", "NMOS Settings", "Removed Registry: " + ip + ":" + port + " (" + removed + " resources dropped)");
+        this.syncNmos.setState(this.nmosState);
+        this.updateCrosspoint();
+        this.updateSyncConnectionState();
+    }
+
+    private addStaticRegistries() {
+        (this.settings.staticNmosRegistries || []).forEach((staticRegistry) => {
+            try {
+                this.addRegistry({
+                    ip: staticRegistry.ip,
+                    port: staticRegistry.port,
+                    priority: staticRegistry.priority,
+                    source: "static",
+                    domain: staticRegistry.domain,
+                });
+            } catch (e) {
+                SyncLog.log("error","NMOS Settings","Can not add Static Registry: "+ JSON.stringify(staticRegistry) );
+            }
+        });
+    }
+
     private addRegistry(registry: NmosRegistry) {
-        
+        if (this.integrated && this.integrated.exclusive && registry.source != "integrated") {
+            // Exclusive integrated registry: never mix in other registries.
+            return;
+        }
+        this.stoppedRegistries.delete("http://" + registry.ip + ":" + registry.port);
+
         let addNew = true;
         let update = -1;
 
@@ -169,7 +245,7 @@ export class NmosRegistryConnector {
             const el = this.nmosRegistryList[i];
             if (el.ip + ":" + el.port == registry.ip + ":" + registry.port) {
                 addNew = false;
-                if (el.source != "static") {
+                if (el.source != "static" && el.source != "integrated") {
                     update = i;
                 }
             }
@@ -227,7 +303,9 @@ export class NmosRegistryConnector {
             this.updateCrosspointTimer = null;
             if(CrosspointAbstraction.instance){
                 CrosspointAbstraction.instance.updateFromNmos(this.nmosState);
-                Topology.instance.updateDevicesFromNmos(this.nmosState);
+                if(Topology.instance){   // topology module can be disabled in settings
+                    Topology.instance.updateDevicesFromNmos(this.nmosState);
+                }
             }
         },100);
     }
@@ -244,6 +322,11 @@ export class NmosRegistryConnector {
         sendersManifestDetail :{}
     };
     private connections = {};
+    /** Registries that were removed: pending retries must not resurrect their subscriptions. */
+    private stoppedRegistries = new Set<string>();
+    /** Paths currently delivered by each subscription, for stale-resource cleanup on resync. */
+    private subscriptionPaths: { [key: string]: Set<string> } = {};
+    private retryDelay: { [key: string]: number } = {};
 
 
     private getSubscription(nmosRegistryUrl: string, resource: string) {
@@ -252,60 +335,116 @@ export class NmosRegistryConnector {
         })
     }
 
+    private closeSubscription(key: string) {
+        let c = this.connections[key];
+        if (!c) {
+            return;
+        }
+        c.closedByUs = true;
+        if (c.heartbeat) {
+            clearInterval(c.heartbeat);
+            c.heartbeat = null;
+        }
+        try {
+            c.ws.onmessage = () => {};
+            c.ws.terminate ? c.ws.terminate() : c.ws.close();
+        } catch (e) {}
+    }
+
+    private retrySubscription(nmosRegistryUrl: string, resource: string, version: string) {
+        if (this.stoppedRegistries.has(nmosRegistryUrl)) {
+            return;
+        }
+        let key = nmosRegistryUrl + "_" + resource + "_" + version;
+        // 1 s, 2 s, 4 s ... 10 s. Fast enough to follow a registry restart, cheap when it is down.
+        let delay = this.retryDelay[key] || 1000;
+        this.retryDelay[key] = Math.min(delay * 2, 10000);
+        setTimeout(() => {
+            if (!this.stoppedRegistries.has(nmosRegistryUrl)) {
+                this.getVersionSubscription(nmosRegistryUrl, resource, version);
+            }
+        }, delay);
+    }
+
     private getVersionSubscription(nmosRegistryUrl: string, resource: string, version:string){
+        if (this.stoppedRegistries.has(nmosRegistryUrl)) {
+            return;
+        }
+        let fullResource = nmosRegistryUrl + "_" + resource + "_" + version;
         axios.post(nmosRegistryUrl + "/x-nmos/query/" + version + "/subscriptions", {
             resource_path: resource,
             params: {},
             persist: false,
             max_update_rate_ms: 50,
-        }).then((response: any) => {
+        }, {timeout: this.getTimeout("queryTimeout", 5000)}).then((response: any) => {
+            if (this.stoppedRegistries.has(nmosRegistryUrl)) {
+                return;
+            }
             this.logReset = true;
             let subscription = response.data;
-            let fullResource = nmosRegistryUrl + "_" + resource + "_" + version;
-            if (this.connections[fullResource]) {
-                this.connections[fullResource].ws.onmessage = (message) => {};
-                try{
-                    this.connections[fullResource].ws.close();
-                }catch(e){}
-            }
-            this.connections[fullResource] = {
-                version,
-                subscription,
-                ws: new WebSocket(subscription.ws_href),
-            };
+            this.closeSubscription(fullResource);
 
-            this.connections[fullResource].ws.error = () => {
-                this.connections[fullResource].ws.onmessage = (message) => {};
-            };
+            let ws = new WebSocket(subscription.ws_href);
+            let conn: any = { version, subscription, ws, initialSync: true, alive: true, heartbeat: null, closedByUs: false };
+            this.connections[fullResource] = conn;
 
-            this.connections[fullResource].ws.onclose = () => {
-                this.connections[fullResource].ws.onmessage = (message) => {};
-                
+            ws.on("error", (e: any) => {
+                // "close" follows, which schedules the retry
+                if (this.logReset) {
+                    SyncLog.log("warning", "NMOS", "Registry websocket error: " + nmosRegistryUrl + ", " + resource + ", " + version + ": " + e.message);
+                }
+            });
+            ws.on("pong", () => {
+                conn.alive = true;
+            });
+
+            ws.onclose = () => {
+                if (conn.heartbeat) {
+                    clearInterval(conn.heartbeat);
+                    conn.heartbeat = null;
+                }
+                ws.onmessage = () => {};
+                this.updateSyncConnectionState();
+                if (conn.closedByUs || this.connections[fullResource] !== conn) {
+                    return;
+                }
                 SyncLog.log("error",  "NMOS","Closed subscription to Registry: " + nmosRegistryUrl + ", " + resource + ", " + version );
-                setTimeout(()=>{
-                    this.getVersionSubscription(nmosRegistryUrl,resource,version );
-                },1000)
-                this.updateSyncConnectionState();
+                this.retrySubscription(nmosRegistryUrl, resource, version);
             };
-            this.connections[fullResource].ws.onopen = () => {
+            ws.onopen = () => {
+                this.retryDelay[fullResource] = 1000;
+                // Detect half-open connections (registry host gone, cable pulled): without this
+                // the socket can stay "open" forever while no updates arrive.
+                conn.heartbeat = setInterval(() => {
+                    if (!conn.alive) {
+                        SyncLog.log("warning", "NMOS", "Registry websocket did not answer ping, reconnecting: " + nmosRegistryUrl + ", " + resource + ", " + version);
+                        try { ws.terminate(); } catch (e) {}
+                        return;
+                    }
+                    conn.alive = false;
+                    try { ws.ping(); } catch (e) {}
+                }, 10000);
                 this.updateSyncConnectionState();
             };
 
-            this.connections[fullResource].ws.onmessage = (message) => {
-                this.updateState(JSON.parse(message.data),version);
+            ws.onmessage = (message) => {
+                conn.alive = true;
+                let initial = conn.initialSync;
+                conn.initialSync = false;
+                try{
+                    this.updateState(JSON.parse(message.data as string), version, fullResource, nmosRegistryUrl, initial);
+                }catch(e){
+                    SyncLog.log("error", "NMOS", "Can not process registry message: " + e.message);
+                }
             };
-            
+
             SyncLog.log("info",  "NMOS","Subscribed to Registry: " + nmosRegistryUrl + ", " + resource + ", " + version );
         }).catch((error) => {
-            
-            //console.log(error);
-            	setTimeout(()=>{
-                    this.getVersionSubscription(nmosRegistryUrl,resource,version );
-                },20000)
-                if(this.logReset){
-                    this.logReset = false;
-                    SyncLog.log("error",  "NMOS","Error While creating NMOS Subscription on Registry: " + nmosRegistryUrl + ", " + resource + ", " + version, {message:error.message});
-                }
+            if(this.logReset){
+                this.logReset = false;
+                SyncLog.log("error",  "NMOS","Error While creating NMOS Subscription on Registry: " + nmosRegistryUrl + ", " + resource + ", " + version, {message:error.message});
+            }
+            this.retrySubscription(nmosRegistryUrl, resource, version);
         });
     }
 
@@ -324,7 +463,7 @@ export class NmosRegistryConnector {
     }
 
     updateNewNmosItemTimer:any|null = null;
-    private updateState(message: any, version:string) {
+    private updateState(message: any, version:string, subKey:string = "", registryUrl:string = "", initialSync:boolean = false) {
         //console.log("updates from registry: " + message.type)
         let newItem = false;
         let type = "";
@@ -334,6 +473,45 @@ export class NmosRegistryConnector {
             type = (message.grain.topic as string).split("/").join("");
         } catch (e) {}
         //console.log("updates from registry: " +  (message.grain.topic as string) + " > " + type)
+        if (this.nmosState[type] && subKey) {
+            if (!this.subscriptionPaths[subKey]) {
+                this.subscriptionPaths[subKey] = new Set<string>();
+            }
+            let held = this.subscriptionPaths[subKey];
+            if (initialSync) {
+                // First message of a (re)connected subscription is the full current set.
+                // Anything this subscription delivered before but is not in it anymore was
+                // removed while we were disconnected (e.g. registry restart, node expired).
+                let current = new Set<string>();
+                for (let g of message.grain.data || []) {
+                    if (g && typeof g.path == "string" && g.hasOwnProperty("post")) {
+                        current.add(g.path);
+                    }
+                }
+                for (let path of held) {
+                    if (!current.has(path)) {
+                        let item = this.nmosState[type][path];
+                        if (item && item["_sourceVersion"] == version && item["_sourceRegistry"] == registryUrl) {
+                            delete this.nmosState[type][path];
+                            changes = true;
+                        }
+                    }
+                }
+                held.clear();
+                if (changes) {
+                    SyncLog.log("info", "NMOS", "Resync with registry " + registryUrl + " removed stale " + type + ".");
+                }
+            }
+            for (let g of message.grain.data || []) {
+                if (g && typeof g.path == "string") {
+                    if (g.hasOwnProperty("post")) {
+                        held.add(g.path);
+                    } else {
+                        held.delete(g.path);
+                    }
+                }
+            }
+        }
         if (this.nmosState[type]) {
             //console.log(JSON.stringify(message,null, 2))
             message.grain.data.forEach((g: any) => {
@@ -356,6 +534,7 @@ export class NmosRegistryConnector {
                                 }
 
                                 postData["_sourceVersion"] = version;
+                                postData["_sourceRegistry"] = registryUrl;
 
                                 NmosRegistryConnector.hookCallbackList[type].forEach((f)=>{
                                     f(g.path, postData);
@@ -389,7 +568,7 @@ export class NmosRegistryConnector {
                     } else {
                         // remove element
                         try {
-                            if(this.nmosState[type][g.path]["_sourceVersion"] == version){
+                            if(this.nmosState[type][g.path]["_sourceVersion"] == version && (!registryUrl || this.nmosState[type][g.path]["_sourceRegistry"] == registryUrl)){
                                 delete this.nmosState[type][g.path];
                                 changes = true;
                             }
@@ -639,35 +818,56 @@ export class NmosRegistryConnector {
         }
     }
 
+    private connectionStateTimer: NodeJS.Timeout | null = null;
+    private connectionStateDirty = false;
+
+    /**
+     * Publish registry connection state. Coalesced: previously every call started another
+     * endless 2 s loop, so the number of loops grew with every websocket open/close.
+     */
     updateSyncConnectionState() {
+        this.connectionStateDirty = true;
+        if (this.connectionStateTimer) {
+            return;
+        }
+        this.connectionStateTimer = setTimeout(() => {
+            this.connectionStateTimer = null;
+            this.publishConnectionState();
+        }, 200);
+    }
+
+    private publishConnectionState() {
+        this.connectionStateDirty = false;
         let list = [];
         this.nmosRegistryList.forEach((registry) => {
             let entry:any = structuredClone(registry);
-            //let entry = JSON.parse(JSON.stringify(registry));
             entry.connected = [];
             try {
                 const url = "http://" + registry.ip + ":" + registry.port + "";
                 let endpoints = ["nodes", "devices", "sources", "senders", "receivers", "flows"];
                 endpoints.forEach((e) => {
                     Object.keys(this.connections).forEach((c)=>{
-                        if(c.startsWith(url + "_/" + e )){
-                            if (this.connections[c].ws.readyState == WebSocket.OPEN) {
-                                entry.connected.push({endpoint:e, version:this.connections[c].version, connected:true});
-                            }else{
-                                entry.connected.push({endpoint:e, version:this.connections[c].version, connected:false});
-                            }
+                        if(c.startsWith(url + "_/" + e + "_")){
+                            let open = this.connections[c].ws && this.connections[c].ws.readyState == WebSocket.OPEN;
+                            entry.connected.push({endpoint:e, version:this.connections[c].version, connected:!!open});
                         }
                     })
                 });
             } catch (e) {}
             list.push(entry);
         });
-        this.syncConnectionState.setState({ registries: list });
-        setTimeout(()=>{
-            this.updateSyncConnectionState();
-        },2000)
+        this.syncConnectionState.setState({ registries: list, integrated: this.integrated ? { ...this.integrated } : null });
     }
 
+    /** True if every subscription to the given registry has an open websocket. */
+    isRegistryConnected(ip:string, port:number){
+        const url = "http://" + ip + ":" + port;
+        let subs = Object.keys(this.connections).filter((c)=>c.startsWith(url + "_"));
+        if(subs.length == 0){
+            return false;
+        }
+        return subs.every((c)=>this.connections[c].ws && this.connections[c].ws.readyState == WebSocket.OPEN);
+    }
 
     reconnectOnChanges(senderId:string){
         CrosspointAbstraction.instance.reconnectOnChangesFromNmos(senderId);
@@ -682,6 +882,60 @@ export class NmosRegistryConnector {
             }
         }catch(e){}
         return def;
+    }
+
+    /** IS-05 Connection API hrefs of a device, preferred version first. */
+    /**
+     * GET with one retry on network level failures (timeout, reset, refused). Devices are
+     * briefly unresponsive e.g. while re-registering after a registry restart; HTTP error
+     * answers are returned immediately.
+     */
+    private async getWithRetry(url:string, timeout:number){
+        try{
+            return await axios.get(url, {timeout});
+        }catch(e){
+            if(axios.isAxiosError(e) && !e.response){
+                await sleep(500);
+                return await axios.get(url, {timeout});
+            }
+            throw e;
+        }
+    }
+
+    private connectionHrefs(device:any){
+        // Every advertised IS-05 control, newest version first. Resources of a newer version
+        // (e.g. MXL senders are v1.2-only) answer 409 on older API versions, so all versions are
+        // kept as fallbacks instead of stopping at the first version found.
+        let hrefs = [];
+        for(let type of [
+            {type:"urn:x-nmos:control:sr-ctrl/v1.2",version:"v1.2"},
+            {type:"urn:x-nmos:control:sr-ctrl/v1.1",version:"v1.1"},
+            {type:"urn:x-nmos:control:sr-ctrl/v1.0",version:"v1.0"},
+        ]){
+            for(let control of (device && device.controls) || []){
+                if(control.type == type.type){
+                    hrefs.push({href:control.href, version:type.version});
+                }
+            }
+        }
+        return hrefs;
+    }
+
+    private async getSenderActiveTransportParams(device:any, senderId:string):Promise<any[]>{
+        let lastError = "no IS-05 control";
+        for(let h of this.connectionHrefs(device)){
+            let url = h.href + (h.href.endsWith("/") ? "" : "/") + "single/senders/" + senderId + "/active";
+            try{
+                let r = await this.getWithRetry(url, this.getTimeout("manifestTimeout", 5000));
+                if(r.data && Array.isArray(r.data.transport_params)){
+                    return r.data.transport_params;
+                }
+                lastError = "no transport_params in /active";
+            }catch(e){
+                lastError = e.message;
+            }
+        }
+        throw new Error(lastError);
     }
 
     async connectionGetSenderInfo(senderId:string){
@@ -713,21 +967,31 @@ export class NmosRegistryConnector {
             return info;
         }
 
-        // TODO: need to load manifest always
-        // Now: Always load manifest
-        //if(this.nmosState.sendersManifestDetail.hasOwnProperty(senderId)){
-        //    manifest = this.nmosState.sendersManifestDetail[senderId]
-        //    info.manifestFile = manifest._RAWSDP;
-        //}else{
-            // Load manifest
-            try{
-                let sdp = await axios.get(sender.manifest_href, {timeout: this.getTimeout("manifestTimeout", 5000)})
-                info.manifestFile = sdp.data;
-            }catch(e){
-                info.error = "Can not load Manifest from sender: " + e.code;
+        let transport = shortTransport(sender.transport);
+        info.transport = transport;
+
+        if(transport == "rtp" || transport == "rtp.mcast"){
+            if(!sender.manifest_href){
+                info.error = "Sender has no manifest (SDP) URL.";
                 return info;
             }
-        //}
+            try{
+                let sdp = await this.getWithRetry(sender.manifest_href, this.getTimeout("manifestTimeout", 5000));
+                info.manifestFile = sdp.data;
+            }catch(e){
+                info.error = "Can not load Manifest from sender: " + (e.code || e.message);
+                return info;
+            }
+        }else{
+            // No SDP for websocket (IS-07), MQTT, MXL ...: the receiver needs the sender's
+            // active transport parameters (connection_uri, broker, ...) from IS-05.
+            try{
+                info.transportParams = await this.getSenderActiveTransportParams(device, senderId);
+            }catch(e){
+                info.error = "Can not read transport parameters of " + transport + " sender: " + e.message;
+                return info;
+            }
+        }
 
         sender.interface_bindings.forEach((name:any)=>{
             node.interfaces.forEach((inter:any)=>{
@@ -736,13 +1000,6 @@ export class NmosRegistryConnector {
                 }
             })
         });
-
-        if(sender.transport == "urn:x-nmos:transport:rtp.mcast"){
-            info.transport = "rtp.mcast"
-        }
-        if(sender.transport == "urn:x-nmos:transport:rtp"){
-            info.transport = "rtp"
-        } 
 
         info.active = sender.subscription.active;
 
@@ -788,57 +1045,39 @@ export class NmosRegistryConnector {
             throw new Error("NMOS: Receiver not available. (Offline?)");
         }
 
-        let interfaces = [];
-        receiver.interface_bindings.forEach((name:any)=>{
-            node.interfaces.forEach((inter:any)=>{
-                if(inter.name == name){
-                    interfaces.push({name:name,mac:inter.port_id});
-                }
-            })
-        });
+        let receiverTransport = shortTransport(receiver.transport);
+        let receiverIsRtp = receiverTransport == "rtp" || receiverTransport == "rtp.mcast";
+        let senderIsRtp = senderInfo.transport == "rtp" || senderInfo.transport == "rtp.mcast";
+        let legs = Math.max(1, (receiver.interface_bindings || []).length);
 
-        
-
-
-        let interfaceCount = Math.min(senderInfo.interfaces.length, interfaces.length);
-        let i = 0;
-
-        for (i = 0; i < interfaceCount; i++) {
-            if(senderInfo.transport == "rtp.mcast" || senderInfo.transport == "rtp"){
-                patch.transport_params.push({interface_ip:"auto",rtp_enabled:true});
-            }else if(senderInfo.transport == "websocket"){
-                // TODO Websocket / MQTT
-                patch.transport_params.push({});
-            }else if(senderInfo.transport == "mqtt"){
-                // TODO Websocket / MQTT
-                patch.transport_params.push({});
-            }else{
-                SyncLog.log("warning", "NMOS Connect", "Sender has no transport Information.");
-                throw new Error("Transport Type missing.");
-            }
+        if(senderInfo.senderId != "disconnect" && senderIsRtp != receiverIsRtp){
+            let id = SyncLog.log("warning", "NMOS Connect", "Transport mismatch: sender " + senderInfo.transport + " -> receiver " + receiverTransport);
+            throw new LoggedError("Transport mismatch: " + senderInfo.transport + " sender can not feed a " + receiverTransport + " receiver.", id);
         }
 
-        interfaceCount = receiver.interface_bindings.length;
-        for (i = i; i < interfaceCount; i++) {
-            if(senderInfo.senderId == "disconnect"){
-                patch.transport_params.push({ rtp_enabled: false });
-            }else{
-                patch.transport_params.push({});
+        if(senderInfo.senderId == "disconnect"){
+            // master_enable=false disconnects; rtp_enabled only exists on RTP receivers
+            for(let i = 0; i < legs; i++){
+                patch.transport_params.push(receiverIsRtp ? { rtp_enabled: false } : {});
             }
-        }
-
-        if(senderInfo.transport == "rtp.mcast" || senderInfo.transport == "rtp"){
+        }else if(senderIsRtp){
+            let interfaceCount = Math.min(senderInfo.interfaces.length, legs);
+            for(let i = 0; i < legs; i++){
+                // legs the sender does not have (ST 2022-7 receiver, single leg sender) are left alone
+                patch.transport_params.push(i < Math.max(1, interfaceCount) ? {interface_ip:"auto", rtp_enabled:true} : {});
+            }
             let manifest = senderInfo.manifestFile;
-
             if(this.settings.fixSdpBugs){
                 manifest = manifest.replace("colorimetry=UNSPECIFIED;", "colorimetry=BT709;");
                 manifest = manifest.replace("TCS=UNSPECIFIED;", "TCS=SDR;");
             }
-
             patch.transport_file = {
                 type: "application/sdp",
                 data: manifest,
             };
+        }else{
+            // filled per control endpoint below, from the receiver's /constraints
+            patch.transport_params = null;
         }
 
         if(senderInfo.senderId == "disconnect"){
@@ -863,60 +1102,140 @@ export class NmosRegistryConnector {
             //}
         //}
 
-        let versionFound = false;
-        let controlHrefs = [];
-        let controlTypes = [{type:"urn:x-nmos:control:sr-ctrl/v1.1",version:"v1.1"}, {type:"urn:x-nmos:control:sr-ctrl/v1.0",version:"v1.0"}]
+        let controlHrefs = this.connectionHrefs(device);
 
-        for(let type of controlTypes){
-            device.controls.forEach((control)=>{
-                if(control.type == type.type){
-                    controlHrefs.push({href:control.href, version:type.version});
-                    versionFound = true;
-                }
-            })
-            if(versionFound){
-                break;
-            }
-        }
+        // Try every control endpoint (devices often expose one per interface). A network level
+        // failure (timeout, refused, unreachable) moves on to the next one; an HTTP error answer
+        // from the receiver is final. After a successful PATCH the receiver's /active state is
+        // read back, so "ok" means the receiver really switched, not just that it accepted the
+        // request. One automatic retry covers receivers that drop a staged change.
+        let expectedSender = senderInfo.senderId == "disconnect" ? null : senderInfo.senderId;
+        let verify = !(this.settings.nmos && this.settings.nmos.verifyConnections === false);
+        let networkErrors = [];
 
-        let done = false;
-
-        // TODO Check control hrefs for first response....
+        // After a network failure, other API versions on the same host would fail the same way
+        // (and each costs a full timeout); only endpoints on other hosts/interfaces are tried.
+        let deadOrigins = new Set<string>();
+        let originOf = (u:string) => { try { return new URL(u).host; } catch (e) { return u; } };
 
         for(let href of controlHrefs){
-            // TODO, version specific things
-            let fixSlash = ""
-            if(href.href[href.href.length-1] == "/"){
-                fixSlash = ""
-            }else{
-                fixSlash = "/"
+            if(deadOrigins.has(originOf(href.href))){
+                continue;
             }
-            let patchHref = href.href + fixSlash + "single/receivers/" + receiverId + "/staged"
-            try{
-                let result = await axios.patch(patchHref, patch, {timeout:this.getTimeout("patchTimeout", 10000)});
-                return SyncLog.log("success", "nmos_connect", "Successfully patched: "+receiverId, {href:patchHref, data:patch})
-            }catch(e){
-                if (axios.isAxiosError(e)) {
-                    if(e.code == "ETIMEDOUT"){
-                        // NEXT
-                        let id = SyncLog.log("info", "nmos_connect", "Patch on "+patchHref+" timed out, trying next.");
-                    }else{
-                        // TODO....
-                        if(e.code == "ERR_BAD_REQUEST"){
-                            let id = SyncLog.log("error", "nmos_connect", "Receiver "+receiverId+" returned Error: "+e.code,{controlHrefs,failedControl:patchHref,patch, error:e.response.data,});
-                            throw new LoggedError("Patch failed: "+e.response.data.error + " / " +e.response.data.debug , id);
-                        }
-                        let id = SyncLog.log("error", "nmos_connect", "Receiver "+receiverId+" returned Error: "+e.code,{controlHrefs,failedControl:patchHref,patch, message:e.message});
-                        throw new LoggedError("Receiver returned Error: "+e.code, id);
-                    }
-                }else{
-                    throw new LoggedError("Patch Failed: "+e.message);
+            let base = href.href + (href.href[href.href.length-1] == "/" ? "" : "/") + "single/receivers/" + receiverId;
+            let patchHref = base + "/staged";
+            if(patch.transport_params === null){
+                try{
+                    patch.transport_params = await this.buildNonRtpParams(base, senderInfo, legs);
+                }catch(e){
+                    networkErrors.push({href:base + "/constraints", message:e.message, code:e.code});
+                    continue;
                 }
-                
+            }
+            for(let attempt = 1; attempt <= 2; attempt++){
+                try{
+                    await axios.patch(patchHref, patch, {timeout:this.getTimeout("patchTimeout", 10000)});
+                }catch(e){
+                    if (axios.isAxiosError(e) && e.response && e.response.status == 409) {
+                        // resource version does not match this API version: try the next control
+                        networkErrors.push({href:patchHref, message:"409 version conflict"});
+                        break;
+                    }
+                    if (axios.isAxiosError(e) && e.response) {
+                        let data:any = e.response.data || {};
+                        let id = SyncLog.log("error", "nmos_connect", "Receiver "+receiverId+" rejected the connection: HTTP "+e.response.status,{controlHrefs,failedControl:patchHref,patch, error:data});
+                        throw new LoggedError("Patch failed: " + (data.error || ("HTTP " + e.response.status)) + (data.debug ? " / " + data.debug : ""), id);
+                    }
+                    networkErrors.push({href:patchHref, message:e.message, code:e.code});
+                    deadOrigins.add(originOf(href.href));
+                    SyncLog.log("info", "nmos_connect", "Patch on "+patchHref+" failed ("+(e.code || e.message)+"), trying next control endpoint.");
+                    break; // next href
+                }
+
+                if(!verify){
+                    return SyncLog.log("success", "nmos_connect", "Successfully patched: "+receiverId, {href:patchHref, data:patch});
+                }
+
+                let check = await this.verifyActive(base, expectedSender, patch.master_enable);
+                if(check.ok){
+                    return SyncLog.log("success", "nmos_connect", "Connected and verified: "+receiverId + (attempt > 1 ? " (after retry)" : ""), {href:patchHref, data:patch, active:check.active});
+                }
+                if(check.unverifiable){
+                    // Could not read /active (old or partial implementations): accept the PATCH result.
+                    return SyncLog.log("success", "nmos_connect", "Successfully patched (not verifiable): "+receiverId, {href:patchHref, data:patch, reason:check.reason});
+                }
+                if(attempt == 1){
+                    SyncLog.log("warning", "nmos_connect", "Receiver "+receiverId+" did not activate ("+check.reason+"), retrying once.", {active:check.active});
+                    await sleep(300);
+                    continue;
+                }
+                let id = SyncLog.log("error", "nmos_connect", "Receiver "+receiverId+" did not activate the connection: "+check.reason, {href:patchHref, patch, active:check.active});
+                throw new LoggedError("Receiver did not activate: " + check.reason, id);
             }
         }
-        let id = SyncLog.log("error", "nmos_connect", "Receiver Control unreachable.",{controlHrefs,patch});
+        let id = SyncLog.log("error", "nmos_connect", "Receiver Control unreachable.",{controlHrefs,patch,networkErrors});
         throw new LoggedError("Receiver Control unreachable.", id);
+    }
+
+    /**
+     * Map a non-RTP sender's active transport params onto what the receiver accepts.
+     * The receiver's /constraints list the parameter names per leg; MQTT sender
+     * destination_host/port become receiver source_host/port.
+     */
+    private async buildNonRtpParams(receiverBase:string, senderInfo:CrosspointConnectionSenderInfo, legs:number){
+        let constraints:any[] = [];
+        let r = await axios.get(receiverBase + "/constraints", {timeout: this.getTimeout("verifyTimeout", 3000)});
+        if(Array.isArray(r.data)){
+            constraints = r.data;
+        }
+        let senderParams = senderInfo.transportParams || [];
+        let rename:any = { destination_host: "source_host", destination_port: "source_port" };
+        let result = [];
+        for(let i = 0; i < Math.max(legs, constraints.length, 1); i++){
+            let allowed = constraints[i] ? Object.keys(constraints[i]) : null;
+            let src = senderParams[i] || senderParams[0] || {};
+            let leg:any = {};
+            for(let key of Object.keys(src)){
+                let target = rename[key] && senderInfo.transport == "mqtt" ? rename[key] : key;
+                if(allowed && !allowed.includes(target)){
+                    continue;
+                }
+                leg[target] = src[key];
+            }
+            result.push(leg);
+        }
+        return result.slice(0, Math.max(legs, constraints.length, 1));
+    }
+
+    /** Read back /active of an IS-05 receiver and compare it with what was requested. */
+    private async verifyActive(base:string, expectedSender:string|null, masterEnable:boolean){
+        let active:any = null;
+        // activate_immediate should be applied when the PATCH returns, some devices need a moment
+        for(let i = 0; i < 3; i++){
+            try{
+                let r = await axios.get(base + "/active", {timeout:this.getTimeout("verifyTimeout", 3000)});
+                active = r.data;
+            }catch(e){
+                if (axios.isAxiosError(e) && e.response && e.response.status == 404) {
+                    return {ok:false, unverifiable:true, reason:"no /active endpoint", active:null};
+                }
+                if(i == 2){
+                    return {ok:false, unverifiable:true, reason:"/active not readable: " + e.message, active:null};
+                }
+            }
+            if(active){
+                let senderOk = expectedSender === null || active.sender_id == expectedSender;
+                let enableOk = active.master_enable === masterEnable;
+                if(senderOk && enableOk){
+                    return {ok:true, unverifiable:false, reason:"", active};
+                }
+            }
+            await sleep(150 * (i + 1));
+        }
+        let reason = !active ? "no active state" :
+            (expectedSender !== null && active.sender_id != expectedSender) ? "active sender is " + active.sender_id :
+            "master_enable is " + active.master_enable;
+        return {ok:false, unverifiable:false, reason, active};
     }
 
 
@@ -924,25 +1243,9 @@ export class NmosRegistryConnector {
     async enableFlow(senderId:string, disable=false){
 
         try{
-            let versionFound = false;
-            let controlHrefs = [];
-
             let sender = this.nmosState.senders[senderId];
             let device = this.nmosState.devices[sender.device_id];
-
-            let controlTypes = [{type:"urn:x-nmos:control:sr-ctrl/v1.1",version:"v1.1"}, {type:"urn:x-nmos:control:sr-ctrl/v1.0",version:"v1.0"}]
-
-            for(let type of controlTypes){
-                device.controls.forEach((control)=>{
-                    if(control.type == type.type){
-                        controlHrefs.push({href:control.href, version:type.version});
-                        versionFound = true;
-                    }
-                })
-                if(versionFound){
-                    break;
-                }
-            }
+            let controlHrefs = this.connectionHrefs(device);
 
             let patch:any = {
                 "receiver_id": null,
@@ -1023,25 +1326,9 @@ export class NmosRegistryConnector {
     async setFlowMulticast(senderId:string, data:any){
 
         try{
-            let versionFound = false;
-            let controlHrefs = [];
-
             let sender = this.nmosState.senders[senderId];
             let device = this.nmosState.devices[sender.device_id];
-
-            let controlTypes = [{type:"urn:x-nmos:control:sr-ctrl/v1.1",version:"v1.1"}, {type:"urn:x-nmos:control:sr-ctrl/v1.0",version:"v1.0"}]
-
-            for(let type of controlTypes){
-                device.controls.forEach((control)=>{
-                    if(control.type == type.type){
-                        controlHrefs.push({href:control.href, version:type.version});
-                        versionFound = true;
-                    }
-                })
-                if(versionFound){
-                    break;
-                }
-            }
+            let controlHrefs = this.connectionHrefs(device);
 
             let patch:any = {
                 "receiver_id": null,
@@ -1145,7 +1432,7 @@ interface NmosRegistry {
     port: number;
     domain: string;
     priority: number;
-    source: "mdns" | "static";
+    source: "mdns" | "static" | "integrated";
 }
 
 interface ConnectionList {
@@ -1168,4 +1455,15 @@ interface CrosspointSender {
 }
 
 
-
+/** "urn:x-nmos:transport:rtp.mcast" -> "rtp.mcast", "urn:x-nmos:transport:websocket" -> "websocket" */
+export function shortTransport(urn:string){
+    if(typeof urn != "string" || urn == ""){
+        return "";
+    }
+    let t = urn.startsWith("urn:x-nmos:transport:") ? urn.slice("urn:x-nmos:transport:".length) : urn;
+    // urn:x-nmos:transport:rtp.ucast etc.
+    if(t.startsWith("rtp")){
+        return t == "rtp.mcast" ? "rtp.mcast" : "rtp";
+    }
+    return t;
+}

@@ -54,6 +54,7 @@ interface ResolvedConnection {
 interface FlowIndexEntry {
     address: string;
     label: string;
+    available: boolean;
 }
 
 export interface PresetDiffEntry {
@@ -226,6 +227,7 @@ export class PresetManager {
                     senderIndex[flow.id] = {
                         address: `${dev.num}.${FLOW_TYPE_TO_CHAR[type] || "u"}${flow.num}`,
                         label: `${dev.alias || dev.name} / ${flow.alias || flow.name}`,
+                        available: dev.available !== false && flow.available !== false,
                     };
                 }
             }
@@ -234,6 +236,7 @@ export class PresetManager {
                     receiverIndex[flow.id] = {
                         address: `${dev.num}.${FLOW_TYPE_TO_CHAR[type] || "u"}${flow.num}`,
                         label: `${dev.alias || dev.name} / ${flow.alias || flow.name}`,
+                        available: dev.available !== false && flow.available !== false,
                         connectedFlow: flow.connectedFlow,
                     };
                 }
@@ -256,7 +259,9 @@ export class PresetManager {
 
         let targetIds: string[];
         if (type === "absolute") {
-            targetIds = Object.keys(receiverIndex);
+            // Offline receivers have no meaningful routing; storing them would disconnect
+            // them on recall once they come back.
+            targetIds = Object.keys(receiverIndex).filter((id) => receiverIndex[id].available);
         } else {
             targetIds = (receiverIds || []).filter((id) => receiverIndex.hasOwnProperty(id));
             if (targetIds.length === 0) {
@@ -350,6 +355,10 @@ export class PresetManager {
                 warnings.push(`Destination "${c.destinationLabel}" is no longer present, skipped.`);
                 continue;
             }
+            if (!dst.available) {
+                warnings.push(`Destination "${c.destinationLabel}" is offline, skipped.`);
+                continue;
+            }
             if (skipUnchanged && (dst.connectedFlow || "") === (c.sourceId || "")) {
                 unchanged++;
                 continue;
@@ -359,6 +368,10 @@ export class PresetManager {
                 continue;
             }
             let src = senderIndex[c.sourceId];
+            if (src && !src.available) {
+                warnings.push(`Source "${c.sourceLabel}" for destination "${c.destinationLabel}" is offline, skipped.`);
+                continue;
+            }
             if (!src) {
                 warnings.push(
                     `Source "${c.sourceLabel}" for destination "${c.destinationLabel}" is no longer present, skipped.`
@@ -393,14 +406,24 @@ export class PresetManager {
                     reason: "destination not present",
                 };
             }
-            if (c.sourceId && !senderIndex[c.sourceId]) {
+            if (!dst.available) {
+                return {
+                    destinationId: c.destinationId,
+                    destinationLabel: dst.label,
+                    fromLabel: "",
+                    toLabel: c.sourceLabel,
+                    status: "missing",
+                    reason: "destination offline",
+                };
+            }
+            if (c.sourceId && (!senderIndex[c.sourceId] || !senderIndex[c.sourceId].available)) {
                 return {
                     destinationId: c.destinationId,
                     destinationLabel: dst.label,
                     fromLabel: labelOf(dst.connectedFlow),
                     toLabel: c.sourceLabel,
                     status: "missing",
-                    reason: "source not present",
+                    reason: senderIndex[c.sourceId] ? "source offline" : "source not present",
                 };
             }
             let same = (dst.connectedFlow || "") === (c.sourceId || "");

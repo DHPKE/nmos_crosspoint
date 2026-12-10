@@ -2,7 +2,14 @@
 
 
 ### Version 2.1.0 ( no release yet )
-- Bundled NMOS registry (nmos-cpp, `rhastie/nmos-cpp` like Easy-NMOS) in `docker-compose.yml` (macvlan) and new `docker-compose.host.yml` (host networking quick start), with embedded MQTT broker
+- Integrated NMOS registry: nmos-cpp built into the Docker image, started / health-checked / restarted by NMOS Crosspoint, configured on the Settings page (ports, bind and advertised addresses, DNS-SD domain and priority, label, expiry, logging), crosspoint connected directly and exclusively by default
+- Settings page rewritten: integrated registry configuration and status, registry connection overview
+- Routing: IS-05 `/active` read-back verification with one retry, websocket / MQTT / MXL transports (sender transport params mapped via receiver constraints), IS-05 v1.2 support with version fallback, transport aware device routing, disconnect of non-RTP receivers fixed
+- Registry client: resync removes stale resources after reconnects, websocket ping / pong, retry back-off, registries can be removed at runtime
+- Fix: every websocket event started another endless 2 s connection-state loop
+- Fix: server crashed on registry data when the topology module was disabled; uncaught errors are logged instead of killing the server (and the registry)
+- Device HTTP: no keep-alive (connections piled up per device), max. 4 parallel requests per device (`nmos.maxConnectionsPerDevice`), one retry for SDP / parameter fetches
+- Presets skip offline sources / destinations with a warning; absolute presets store online receivers only
 - `NMOS_STATIC_REGISTRIES` environment variable overrides `staticNmosRegistries`
 - SKAARHOJ Raw Panel integration (ASCII V1, server and client mode): XY routing with paging, direct / take mode, routing level, preset buttons with tally, display labels, Panels configuration page
 - Presets: recall only switches receivers that differ (force option), preview (diff), active preset tally, update, duplicate, rename, import / export, atomic save, readable source labels

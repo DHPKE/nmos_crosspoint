@@ -1,4 +1,13 @@
 {
+    "integratedRegistry":{
+        "enabled":true,
+        "exclusive":true,
+        "httpPort":8010,
+        "queryWsPort":0,
+        "domain":"local",
+        "priority":10,
+        "label":"nmos-crosspoint-registry"
+    },
     "staticNmosRegistries":[
         {"ip":"10.1.1.201","port":80,"priority":10, "domain":""}
     ],

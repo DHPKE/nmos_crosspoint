@@ -39,7 +39,7 @@ This tool is tested against a lot of devices and now stable and performant with 
 
 ## Dependencies
 
-This tool needs an NMOS Registry (IS-04). **One is bundled**: the Docker Compose files start [nmos-cpp](https://github.com/sony/nmos-cpp) (image `rhastie/nmos-cpp`, the same registry Easy-NMOS uses) next to NMOS Crosspoint. An existing registry in the network works just as well (see below).
+NMOS Crosspoint **includes an NMOS registry**: the Sony [nmos-cpp](https://github.com/sony/nmos-cpp) registry (IS-04 Registration + Query API, DNS-SD advertisement) is built into the Docker image and started, supervised and configured by NMOS Crosspoint itself. An existing registry in the network can be used instead (see *Integrated registry*).
 
 ## Configuration
 
@@ -59,43 +59,56 @@ cp -r server/config_example server/config
 mkdir -p server/state
 ```
 
-### With the bundled registry (macvlan, production)
+### Media network (macvlan, production)
 
-`docker-compose.yml` gives the registry and NMOS Crosspoint their own IP addresses in the media network (macvlan). Change the parent interface, subnet and IPs for your environment. The registry IP (`10.1.1.201`, port 80) matches the default `staticNmosRegistries` entry in `settings.json`.
+`docker-compose.yml` gives NMOS Crosspoint its own IP address in the media network (macvlan). Change the parent interface, subnet and IP for your environment.
 
 ```shell
 docker compose up -d
 ```
 
-| Service | Address |
-|---|---|
-| NMOS Crosspoint UI | `http://10.1.1.120` |
-| NMOS registry (Registration / Query API, nmos-cpp web GUI) | `http://10.1.1.201` (query websocket port 81) |
-| MQTT broker for NMOS MQTT transport (IS-05 / IS-07) | `10.1.1.201:1883` |
+On the container IP (default `10.1.1.120`): UI on port 80, integrated registry on 8010 (Registration / Query API) and 8011 (Query websocket). Devices discover the registry via mDNS, or set `10.1.1.120:8010` as registry in the device.
 
 ### Quick start on one Linux host (host networking)
-
-No macvlan needed, everything uses the host's interfaces:
 
 ```shell
 docker compose -f docker-compose.host.yml up -d
 ```
 
-UI on `http://<host>`, registry on `http://<host>:8010` (websocket 8011, MQTT 1883). The crosspoint is pointed to the registry with the environment variable `NMOS_STATIC_REGISTRIES=127.0.0.1:8010`. Host networking only works properly on Linux; on Docker Desktop (macOS / Windows) mDNS does not reach the LAN, so set the registry address in the devices manually.
+UI on `http://<host>`, registry on `http://<host>:8010`. Host networking only works properly on Linux; on Docker Desktop (macOS / Windows) mDNS does not reach the LAN, so set the registry address in the devices manually.
 
-### Using an existing registry
+The first image build compiles nmos-cpp (pinned with the build arg `NMOS_CPP_REF`) and takes a while; later builds are cached.
 
-Start only the crosspoint and set the registry in `server/config/settings.json` (`staticNmosRegistries`) or via `NMOS_STATIC_REGISTRIES`; registries advertised via mDNS are found automatically.
+## Integrated registry
 
-```shell
-docker compose up -d --no-deps nmos-crosspoint
-```
+The registry is a child process of NMOS Crosspoint. Everything is set on the **Settings** page and applied immediately (the registry restarts, the crosspoint reconnects):
 
-### How devices find the registry
+| Setting | Default | |
+|---|---|---|
+| Run integrated registry | on | off: use static / mDNS discovered registries only (`NMOS_INTEGRATED_REGISTRY=false` also disables it) |
+| Use only this registry | on | the crosspoint ignores all other registries, so the routing state has exactly one source |
+| HTTP port | 8010 | Registration, Query, Admin, Settings and Logging API |
+| Query websocket port | HTTP + 1 | |
+| Bind address | all interfaces | |
+| Advertised address | first interface | address used in DNS-SD and API hrefs |
+| Advertise on addresses | all | interfaces the registry is announced on |
+| DNS-SD domain / priority | `local` / 10 | priority 0-99 = production, 100+ = development |
+| Label, registration expiry, paging limit, logging level | | |
 
-- **mDNS / DNS-SD**: the registry advertises `_nmos-register._tcp` with priority 10 (production range 0-99) in the networks it is attached to. Most devices pick it up automatically.
-- **Unicast DNS-SD or manual**: in managed networks, configure the registry address in the devices or add DNS-SD records to your DNS.
-- Registry settings: `registry/registry.json` (macvlan) / `registry/registry.host.json` (host networking), MQTT broker: `registry/container-config`.
+- **Supervision**: the registry is health-checked every 5 s and restarted automatically (with back-off) when it exits or stops answering. It keeps a stable registry id across restarts. Its output is shown on the Settings page.
+- **Direct connection**: the crosspoint connects to the integrated registry on its local address, never through DNS-SD discovery of itself.
+- Settings are stored in `state/registry.json`; `settings.json` → `integratedRegistry` only provides first-run defaults.
+- Without Docker, install nmos-cpp and set the path of `nmos-cpp-registry` on the Settings page (or `NMOS_REGISTRY_BINARY`). DNS-SD needs an mDNS responder (Avahi on Linux, Bonjour on macOS).
+
+## Routing reliability
+
+- **Verified connections**: after every IS-05 PATCH the receiver's `/active` state is read back. A connection only reports *ok* when the receiver really switched; otherwise it is retried once and then reported as failed.
+- **Every transport**: RTP uses the sender's SDP; websocket (IS-07), MQTT, MXL and other transports use the sender's active transport parameters, mapped to what the receiver accepts. Device routes pair flows by type *and* transport.
+- **IS-05 v1.2, v1.1, v1.0**: the newest advertised version is used, older ones are fallbacks (version conflicts move on to the next). After a network failure only endpoints on other hosts / interfaces are tried, so a dead receiver costs one timeout, not three.
+- **Registry resync**: after a reconnect (registry restart, network drop) the crosspoint compares the full state with what it had and removes devices that disappeared meanwhile. No ghost devices.
+- **Dead connection detection**: registry websockets are pinged every 10 s; half-open connections are dropped and re-subscribed (1 s → 10 s back-off).
+- Sender SDP / parameter fetches are retried once on network errors (devices are briefly busy e.g. while re-registering).
+- **No connection pile-up**: HTTP to devices uses no keep-alive and at most `maxConnectionsPerDevice` (4) parallel requests per device. With Node's default keep-alive, testing left 154 idle connections open to a single device until it stopped answering. Bursts of parallel activations also hung the nmos-cpp example node; whether the per-device limit fully prevents that is not verified yet.
 
 ## Just run it !
 
@@ -159,7 +172,9 @@ Optional values in `config/settings.json` under `nmos`:
 |---|---|---|
 | `connectConcurrency` | 16 | max. parallel IS-05 PATCHes for one salvo / preset |
 | `patchTimeout` | 10000 | ms per IS-05 PATCH (was a fixed 30 s) |
-| `manifestTimeout` | 5000 | ms for fetching a sender's SDP |
+| `manifestTimeout` | 5000 | ms for fetching a sender's SDP / transport parameters |
+| `verifyConnections` | true | read back the receiver's IS-05 `/active` after every PATCH |
+| `maxConnectionsPerDevice` | 4 | max. parallel HTTP requests to one device (no keep-alive) |
 
 ## How it works
 

@@ -1,31 +1,8 @@
-version: '3.6'
-
 services:
 
-  # Bundled NMOS registry (IS-04 Registration + Query API, nmos-cpp, same image as Easy-NMOS).
-  # Devices register here (DNS-SD / mDNS advertisement or manual registry IP), NMOS Crosspoint
-  # reads from its Query API. To use an existing registry instead, start only the crosspoint:
-  #   docker compose up -d --no-deps nmos-crosspoint
-  nmos-registry:
-    image: rhastie/nmos-cpp:latest
-    container_name: nmos-registry
-    hostname: nmos-registry
-    domainname: local
-    restart: unless-stopped
-    environment:
-    - RUN_NODE=FALSE
-    volumes:
-    - "./registry/registry.json:/home/registry.json"
-    - "./registry/container-config:/home/container-config"
-    networks:
-#      oob:
-#        ipv4_address: '10.1.0.201'
-      amber:
-        # matches the default "staticNmosRegistries" entry in server/config_example/settings.json
-        ipv4_address: '10.1.1.201'
-#      blue:
-#        ipv4_address: '10.12.0.201'
-
+  # NMOS Crosspoint with the integrated NMOS registry (nmos-cpp, started and supervised by
+  # NMOS Crosspoint). Registry ports, addresses and DNS-SD are set on the Settings page.
+  # On the container IP: UI on 80, registry Registration/Query API on 8010, websocket 8011.
   nmos-crosspoint:
     build: 
       context: './'
@@ -33,10 +10,10 @@ services:
     hostname: nmos-crosspoint_v2
     domainname: local
     restart: unless-stopped
-    depends_on:
-    - nmos-registry
     ports:
     - "80:80"
+    - "8010:8010"
+    - "8011:8011"
     # Only needed if SKAARHOJ UniSketch panels connect to this server (Raw Panel client mode),
     # must match "listenPort" on the Panels page:
     # - "9923:9923"
@@ -59,11 +36,11 @@ services:
     container_name: nmos-crosspoint-dev
     hostname: nmos-crosspoint-dev
     domainname: local
-    depends_on:
-    - nmos-registry
     ports:
     - "80:80"
     - "5137:5137"
+    - "8010:8010"
+    - "8011:8011"
     volumes:
     - "./server:/nmos-crosspoint/server"
     - "./ui:/nmos-crosspoint/ui"

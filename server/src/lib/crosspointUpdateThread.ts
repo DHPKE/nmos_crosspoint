@@ -744,12 +744,8 @@ class CrosspointUpdateThread{
                                     if(this.nmosState.senders[nmosId].interface_bindings?.length > 1){
                                         source.capabilities.dash7 = true;
                                     }
-                                    if(
-                                        this.nmosState.senders[nmosId].transport == "urn:x-nmos:transport:rtp" ||
-                                        this.nmosState.senders[nmosId].transport == "urn:x-nmos:transport:rtp.mcast"
-                                    ){
-                                        source.capabilities.transport = "rtp";
-                                    }
+                                    // "rtp" for rtp / rtp.mcast / rtp.ucast, otherwise the short transport name
+                                    source.capabilities.transport = transportName(this.nmosState.senders[nmosId].transport);
                                     source.capabilities.mediaTypes.push(this.nmosState.flows[this.nmosState.senders[nmosId].flow_id].media_type);
                                     source.active = this.nmosState.senders[nmosId].subscription.active
                                 }
@@ -797,12 +793,7 @@ class CrosspointUpdateThread{
                                     
                                 ){
                                     receiver.available = true;
-                                    if(
-                                        this.nmosState.receivers[nmosId].transport == "urn:x-nmos:transport:rtp" ||
-                                        this.nmosState.receivers[nmosId].transport == "urn:x-nmos:transport:rtp.mcast"
-                                    ){
-                                        receiver.capabilities.transport = "rtp";
-                                    }
+                                    receiver.capabilities.transport = transportName(this.nmosState.receivers[nmosId].transport);
                                     receiver.active = this.nmosState.receivers[nmosId].subscription.active
                                     receiver.capabilities.mediaTypes = this.nmosState.receivers[nmosId].caps.media_types;
                                     if( this.nmosState.receivers[nmosId].subscription.active && this.nmosState.receivers[nmosId].subscription.sender_id){
@@ -1375,9 +1366,10 @@ class CrosspointUpdateThread{
 let updateThread = new CrosspointUpdateThread();
 
 
-    
-
-    
-
-
-
+function transportName(urn:any){
+    if(typeof urn != "string"){
+        return "";
+    }
+    let t = urn.replace("urn:x-nmos:transport:", "");
+    return t.startsWith("rtp") ? "rtp" : t;
+}

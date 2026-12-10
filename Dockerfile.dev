@@ -1,17 +1,48 @@
-FROM node:20 AS dev
+# Development container: live reloading server and UI, with the integrated nmos-cpp registry.
+ARG NMOS_CPP_REF=4943ba4a34ef092007134773a0226afbc0efb873
+
+FROM ubuntu:24.04 AS nmos-cpp
+ARG NMOS_CPP_REF
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates git cmake make g++ \
+        libcpprest-dev libboost-all-dev libavahi-compat-libdnssd-dev libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+RUN git clone https://github.com/sony/nmos-cpp /src/nmos-cpp \
+    && git -C /src/nmos-cpp checkout ${NMOS_CPP_REF}
+WORKDIR /src/nmos-cpp/Development/build
+RUN cmake .. -DCMAKE_BUILD_TYPE=Release -DNMOS_CPP_BUILD_TESTS=OFF \
+        -DNMOS_CPP_USE_SUPPLIED_JSON_SCHEMA_VALIDATOR=ON -DNMOS_CPP_USE_SUPPLIED_JWT_CPP=ON \
+        -DNMOS_CPP_USE_AVAHI=ON \
+    && make -j"$(nproc)" nmos-cpp-registry \
+    && strip nmos-cpp-registry
+
+FROM ubuntu:24.04 AS dev
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates tini dbus avahi-daemon \
+        libcpprest2.10 libboost-chrono1.83.0t64 libboost-thread1.83.0 libavahi-compat-libdnssd1 libssl3t64 \
+    && rm -rf /var/lib/apt/lists/*
+# Node.js 20 incl. npm from the official image
+COPY --from=node:20-bookworm /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:20-bookworm /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+COPY --from=nmos-cpp /src/nmos-cpp/Development/build/nmos-cpp-registry /usr/local/bin/nmos-cpp-registry
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY docker/avahi-daemon.conf /etc/avahi/avahi-daemon.conf
+RUN chmod +x /usr/local/bin/entrypoint.sh
+ENV NMOS_REGISTRY_BINARY=/usr/local/bin/nmos-cpp-registry
 
 COPY ./ui /nmos-crosspoint/ui
 COPY ./server /nmos-crosspoint/server
 ENV PATH /nmos-crosspoint/server/node_modules/.bin:$PATH
-ENV PATH /app/node_modules/.bin:$PATH
 
 WORKDIR /nmos-crosspoint/ui
 RUN npm install
 RUN npm run build
 
 WORKDIR /nmos-crosspoint/server
-RUN npm install -g typescript@latest
-RUN npm install -g tsc-watch@latest
+RUN npm install -g typescript@latest tsc-watch@latest
 RUN npm install
 
-CMD cd /nmos-crosspoint/server && npm run dev & cd /nmos-crosspoint/ui && npm run dev
+ENTRYPOINT ["tini", "--", "/usr/local/bin/entrypoint.sh"]
+CMD ["sh", "-c", "cd /nmos-crosspoint/server && npm run dev & cd /nmos-crosspoint/ui && npm run dev"]
