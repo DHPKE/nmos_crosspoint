@@ -399,8 +399,8 @@ export class RawPanelController extends EventEmitter {
         }
         let connected = new Set<string>();
         for (let r of dst.receivers) {
-            if (r.connectedFlow) {
-                connected.add(r.connectedFlow);
+            if (r.connectedFlowId) {
+                connected.add(r.connectedFlowId);
             }
         }
         if (connected.size === 0) {
@@ -424,7 +424,7 @@ export class RawPanelController extends EventEmitter {
             let first = this.srcEntries.find((e) => routed.has(e.id));
             return first ? first.label : "";
         }
-        if (dst.receivers.some((r) => r.connectedFlow)) {
+        if (dst.receivers.some((r) => r.connectedFlowId)) {
             return "(other)";
         }
         return dst.receivers.length > 0 ? "(none)" : "";

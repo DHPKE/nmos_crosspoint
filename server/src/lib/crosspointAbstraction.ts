@@ -115,7 +115,7 @@ export async function mapLimit<T, R>(items:T[], limit:number, fn:(item:T)=>Promi
 
         this.startWorker();
 
-        
+
 
 
         if(CrosspointAbstraction.instance == null){
@@ -159,21 +159,43 @@ export async function mapLimit<T, R>(items:T[], limit:number, fn:(item:T)=>Promi
 
     enableFlow(id:string, disable=false){
         return new Promise((resolve, reject) => {
-            if(id.startsWith("nmos_")){
-                let nmosId = id.slice(5);
-                NmosRegistryConnector.instance.enableFlow(nmosId,disable);
-            } 
-            resolve({});
+            if(!NmosRegistryConnector.instance){
+                reject();
+            }else{
+                if(id.startsWith("nmos_")){
+                    let nmosId = id.slice(5);
+                    NmosRegistryConnector.instance.enableFlow(nmosId,disable);
+                }
+                resolve({});
+            }
+        });
+    }
+
+    enableReceiver(id:string, disable=false){
+        return new Promise((resolve, reject) => {
+            if(!NmosRegistryConnector.instance){
+                reject();
+            }else{
+                if(id.startsWith("nmos_")){
+                    let nmosId = id.slice(5);
+                    NmosRegistryConnector.instance.enableReceiver(nmosId, disable);
+                }
+                resolve({});
+            }
         });
     }
 
     setMulticast(id:string, data:any){
         return new Promise((resolve, reject) => {
-            if(id.startsWith("nmos_")){
-                let nmosId = id.slice(5);
-                NmosRegistryConnector.instance.setFlowMulticast(nmosId,data);
-            } 
-            resolve({});
+            if(!NmosRegistryConnector.instance){
+                reject();
+            }else{
+                if(id.startsWith("nmos_")){
+                    let nmosId = id.slice(5);
+                    NmosRegistryConnector.instance.setFlowMulticast(nmosId,data);
+                }
+                resolve({});
+            }
         });
     }
 
@@ -355,7 +377,7 @@ export async function mapLimit<T, R>(items:T[], limit:number, fn:(item:T)=>Promi
                 if(skipUnchanged){
                     connections = connections.filter((c)=>{
                         let target = c.src ? c.src.id : "";
-                        let current = c.dst.connectedFlow || "";
+                        let current = c.dst.connectedFlowId || "";
                         if(target == current){
                             unchanged++;
                             return false;
@@ -526,10 +548,16 @@ export async function mapLimit<T, R>(items:T[], limit:number, fn:(item:T)=>Promi
     }
 
 
-    reconnectOnChangesFromNmos( senderId:string ){
-        if(!this.settings.reconnectOnSdpChanges){
-            return;
-        }
+    /**
+     * Find every receiver currently connected to the given sender and
+     * re-execute the connection. Used whenever the sender's multicast
+     * (or any other SDP-relevant field) changes — without this, receivers
+     * would keep listening to the old destination IP / port.
+     *
+     * Always runs (no settings gate). Caller is responsible for triggering
+     * only when an actual change happened.
+     */
+    public reconnectReceiversOfSender( senderId:string, triggerSource = "unknown"){
         let nmos_senderId = "nmos_"+senderId
         let src:CrosspointFlow = null;
         let dsts:CrosspointFlow[] = [];
@@ -543,21 +571,36 @@ export async function mapLimit<T, R>(items:T[], limit:number, fn:(item:T)=>Promi
             }
             for(let type of Object.keys(dev.receivers)){
                 for( let flow of dev.receivers[type]){
-                    if(flow.connectedFlow == nmos_senderId){
+                    if(flow.connectedFlowId == nmos_senderId){
                         dsts.push(flow);
                     }
                 }
             }
         }
+        if(!src) return;
 
         if(src && dsts.length > 0){
             let cache = new Map<string, Promise<CrosspointConnectionSenderInfo>>();
             let salvo:SalvoContext = { dead: new Set<string>() };
             mapLimit(dsts, this.getConnectConcurrency(), (dst)=>this.executeConnection(src, dst, cache, salvo)).then(()=>{}).catch(()=>{});
             for(let dst of dsts){
-                SyncLog.info("crosspoint","Executed reconnection on SDP Changed: " + src.id +" > "+dst.id);
+                SyncLog.info("crosspoint","Reconnecting receiver " + dst.id + " because sender " + src.id + " transport params changed, trigger source: " + triggerSource);
             }
         }
+    }
+
+    /**
+     * Called when the SDP of a sender changed (detected by manifest re-fetch
+     * in nmosConnector — covers anything: multicast IP, port, channel count,
+     * video format, colorimetry, transfer characteristic, …).
+     *
+     * Gated by `settings.reconnectOnSdpChanges`
+     */
+    reconnectOnChangesFromSdp( senderId:string ){
+        if(!this.settings.reconnectOnSdpChanges){
+            return;
+        }
+        this.reconnectReceiversOfSender(senderId, "sdp");
     }
 
     updateFromNmos(state:any){
@@ -587,12 +630,14 @@ export async function mapLimit<T, R>(items:T[], limit:number, fn:(item:T)=>Promi
         }
 
         if(data.hasOwnProperty("nmosSetMulticast")){
-            NmosRegistryConnector.instance.setFlowMulticast(data.nmosSetMulticast.nmosId,data.nmosSetMulticast.multicast);
+            if(NmosRegistryConnector.instance){
+                NmosRegistryConnector.instance.setFlowMulticast(data.nmosSetMulticast.nmosId,data.nmosSetMulticast.multicast);
+            }
         }
     }
 
-    
-    
+
+
 }
 
 
@@ -612,6 +657,13 @@ export interface CrosspointFlowBitrate {
     hint:string
 }
 
+export interface CrosspointFlowLeg {
+    index:number,
+    dstIp:string,
+    dstPort:string|number,
+    srcIp:string
+}
+
 
 export interface CrosspointFlow {
     id:string,
@@ -625,7 +677,9 @@ export interface CrosspointFlow {
     alias:string,
     hidden:boolean,
 
-    connectedFlow:string,
+    connectedFlowId:string,
+    connectedFlowLabel:string,
+    connectedFlowFormat:string,
 
     type:"video" | "audio" | "data" | "mqtt" | "websocket" | "audiochannel" | "unknown",
     format: string,
@@ -634,7 +688,8 @@ export interface CrosspointFlow {
     capLimits:string,
     channelNumber: number,
     sourceNumber: number,
-    bitrate:CrosspointFlowBitrate
+    bitrate:CrosspointFlowBitrate,
+    legs:CrosspointFlowLeg[]
 };
 
 
@@ -671,8 +726,11 @@ export interface CrosspointDevice {
         mqtt: CrosspointFlow[],
         unknown: CrosspointFlow[],
     },
-    
+
+    clockSourceId:string,
+    clockLocked:boolean,
   }
+
 export interface CrosspointState {
     devices: CrosspointDevice[]
 }
@@ -703,6 +761,7 @@ export interface CrosspointShadowDevice {
     num:number,
     order:number,
     name:string,
+    available:boolean,
     senders:  {
         audio: { [name: string]: CrosspointShadowFlow },
         audiochannel: { [name: string]: CrosspointShadowFlow },

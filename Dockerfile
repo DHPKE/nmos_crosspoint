@@ -24,7 +24,7 @@ RUN cmake .. -DCMAKE_BUILD_TYPE=Release -DNMOS_CPP_BUILD_TESTS=OFF \
     && strip nmos-cpp-registry
 
 # ------------------------------------------------------------ NMOS Crosspoint (UI + server)
-FROM node:20-bookworm AS app
+FROM node:24-bookworm AS app
 COPY ./ui /nmos-crosspoint/ui
 COPY ./server /nmos-crosspoint/server
 WORKDIR /nmos-crosspoint/ui
@@ -38,7 +38,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
         ca-certificates tini dbus avahi-daemon \
         libcpprest2.10 libboost-chrono1.83.0t64 libboost-thread1.83.0 libavahi-compat-libdnssd1 libssl3t64 \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=node:20-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:24-bookworm-slim /usr/local/bin/node /usr/local/bin/node
 COPY --from=nmos-cpp /src/nmos-cpp/Development/build/nmos-cpp-registry /usr/local/bin/nmos-cpp-registry
 COPY --from=app /nmos-crosspoint /nmos-crosspoint
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh

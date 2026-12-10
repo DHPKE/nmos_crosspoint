@@ -126,7 +126,7 @@ export class PresetManager {
             let match = true;
             for (let c of p.connections) {
                 let r = receiverIndex[c.destinationId];
-                if (!r || (r.connectedFlow || "") !== (c.sourceId || "")) {
+                if (!r || (r.connectedFlowId || "") !== (c.sourceId || "")) {
                     match = false;
                     break;
                 }
@@ -219,7 +219,7 @@ export class PresetManager {
 
     private buildFlowIndex(crosspointState: CrosspointState) {
         let senderIndex: { [id: string]: FlowIndexEntry } = {};
-        let receiverIndex: { [id: string]: FlowIndexEntry & { connectedFlow: string } } = {};
+        let receiverIndex: { [id: string]: FlowIndexEntry & { connectedFlowId: string } } = {};
 
         for (let dev of crosspointState.devices) {
             for (let type of Object.keys(dev.senders)) {
@@ -237,7 +237,7 @@ export class PresetManager {
                         address: `${dev.num}.${FLOW_TYPE_TO_CHAR[type] || "u"}${flow.num}`,
                         label: `${dev.alias || dev.name} / ${flow.alias || flow.name}`,
                         available: dev.available !== false && flow.available !== false,
-                        connectedFlow: flow.connectedFlow,
+                        connectedFlowId: flow.connectedFlowId,
                     };
                 }
             }
@@ -274,12 +274,12 @@ export class PresetManager {
             return {
                 destinationId: id,
                 destinationLabel: r.label,
-                sourceId: r.connectedFlow || "",
-                sourceLabel: !r.connectedFlow
+                sourceId: r.connectedFlowId || "",
+                sourceLabel: !r.connectedFlowId
                     ? "(disconnected)"
-                    : senderIndex[r.connectedFlow]
-                    ? senderIndex[r.connectedFlow].label
-                    : r.connectedFlow,
+                    : senderIndex[r.connectedFlowId]
+                    ? senderIndex[r.connectedFlowId].label
+                    : r.connectedFlowId,
             };
         });
 
@@ -359,7 +359,7 @@ export class PresetManager {
                 warnings.push(`Destination "${c.destinationLabel}" is offline, skipped.`);
                 continue;
             }
-            if (skipUnchanged && (dst.connectedFlow || "") === (c.sourceId || "")) {
+            if (skipUnchanged && (dst.connectedFlowId || "") === (c.sourceId || "")) {
                 unchanged++;
                 continue;
             }
@@ -420,17 +420,17 @@ export class PresetManager {
                 return {
                     destinationId: c.destinationId,
                     destinationLabel: dst.label,
-                    fromLabel: labelOf(dst.connectedFlow),
+                    fromLabel: labelOf(dst.connectedFlowId),
                     toLabel: c.sourceLabel,
                     status: "missing",
                     reason: senderIndex[c.sourceId] ? "source offline" : "source not present",
                 };
             }
-            let same = (dst.connectedFlow || "") === (c.sourceId || "");
+            let same = (dst.connectedFlowId || "") === (c.sourceId || "");
             return {
                 destinationId: c.destinationId,
                 destinationLabel: dst.label,
-                fromLabel: labelOf(dst.connectedFlow),
+                fromLabel: labelOf(dst.connectedFlowId),
                 toLabel: labelOf(c.sourceId),
                 status: same ? "unchanged" : "change",
             };

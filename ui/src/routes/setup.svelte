@@ -3,7 +3,7 @@
   import ServerConnector from "../lib/ServerConnector/ServerConnectorService";
   import type { Subject } from "rxjs";
   import { onDestroy, onMount } from "svelte";
-  import JsonTree from "svelte-json-tree";
+  import PrettyJson from "../lib/PrettyJson.svelte";
 
   let rawState: any = {};
   let registry: any = null;          // { settings, status, interfaces }
@@ -232,7 +232,7 @@
   <section class="card-box">
     <button class="btn btn-xs btn-ghost" on:click={() => (showRaw = !showRaw)}>{showRaw ? "Hide" : "Show"} raw server state</button>
     {#if showRaw}
-      <JsonTree value={rawState} shouldShowPreview={true} defaultExpandedLevel={1} --json-tree-font-size="13px" --json-tree-font-family="monospace" />
+      <PrettyJson json={rawState}></PrettyJson>
     {/if}
   </section>
 </div>

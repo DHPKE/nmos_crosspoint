@@ -22,8 +22,8 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
         libcpprest2.10 libboost-chrono1.83.0t64 libboost-thread1.83.0 libavahi-compat-libdnssd1 libssl3t64 \
     && rm -rf /var/lib/apt/lists/*
 # Node.js 20 incl. npm from the official image
-COPY --from=node:20-bookworm /usr/local/bin/node /usr/local/bin/node
-COPY --from=node:20-bookworm /usr/local/lib/node_modules /usr/local/lib/node_modules
+COPY --from=node:24-bookworm /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:24-bookworm /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 COPY --from=nmos-cpp /src/nmos-cpp/Development/build/nmos-cpp-registry /usr/local/bin/nmos-cpp-registry

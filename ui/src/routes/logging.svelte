@@ -4,7 +4,6 @@
     import type { Subject } from "rxjs";
     import { onDestroy, onMount } from "svelte";
 
-    import JsonTree from 'svelte-json-tree';
     import ScrollArea from "../lib/ScrollArea.svelte";
     import { ChevronRight, Icon, MagnifyingGlass, RectangleGroup } from "svelte-hero-icons";
     import PrettyJson from "../lib/PrettyJson.svelte";
@@ -139,8 +138,6 @@
                 }
                 return;
               }
-            if(count < 1000){
-
               
 
                 if(stopScrollId){
@@ -150,6 +147,8 @@
                         return;
                     }
                 }
+
+
 
                 if(log.severity == "error" && filter.severity.error == false){
                     return;
@@ -185,10 +184,8 @@
                 }
 
                 uiList.push(log)
-                count++;
-            }
         })
-
+        console.log(uiList)
     }
 
     let lastLogId = 0;
@@ -203,19 +200,19 @@
                 if(log.id <= lastLogId){
                     // Ignore this message
                 }else{
-                    lastLogId = log.id;
-                    logList.unshift(log);
-                    if (logList.length > 20000) {
+                    let logCopy = JSON.parse(JSON.stringify(log))
+                    logList.unshift(logCopy);
+                    while (logList.length > 200000) {
                         logList.shift();
                     }
-                    newIds.push(log.id);
+                    newIds.push(logCopy.id);
                     setTimeout(()=>{
-                        removeNewId(log.id);
+                        removeNewId(logCopy.id);
                     },500);
                 }
             });
+            lastLogId = state.lastLogId;
         }catch(e){console.log(e)}
-        
         doFilter();
     }
 

@@ -9,9 +9,23 @@ import { SyncObject } from "./SyncServer/syncObject";
 import { Subject } from "rxjs";
 import { WebsocketClient } from "./SyncServer/websocketClient";
 
+
+export interface LogMessage {
+    id:number,
+    time: number,
+    severity:string,
+    text:string,
+    topic:string,
+    raw:string,
+}
+
 export class SyncLog extends SyncObject {
     static instance: SyncLog;
 
+
+    static critical(topic: string,text: string, raw: any= null) {
+        return SyncLog.log("critical",  topic,text, raw);
+    }
 
     static error(topic: string,text: string, raw: any= null) {
         return SyncLog.log("error",  topic,text, raw);
@@ -35,7 +49,7 @@ export class SyncLog extends SyncObject {
         let date = new Date(time).toISOString();
 
         
-        if(SyncLog.consoleDebug || severity == "error"){
+        if(SyncLog.consoleDebug || severity == "critical"){
             console.log(date + "  -  " +severity + " " + topic +"  -  " + text);
             if(raw){
                 console.log(JSON.stringify(raw,null,2));
@@ -45,8 +59,8 @@ export class SyncLog extends SyncObject {
 
         
         if (SyncLog.instance) {
-            let id = SyncLog.instance.lastLogId++;
-            SyncLog.instance.pushMessage(id, time, severity,topic, text,  raw);
+            
+            let id = SyncLog.instance.pushMessage( time, severity,topic, text,  raw);
             return id;
         } else {
             return -1;
@@ -56,7 +70,7 @@ export class SyncLog extends SyncObject {
     constructor() {
         super("log");
         this.setState({logList:[],lastLogId:0})
-        SyncLog.consoleDebug = true;
+        SyncLog.consoleDebug = false;
         SyncLog.instance = this;
 
     }
@@ -71,8 +85,14 @@ export class SyncLog extends SyncObject {
 
     limitHistory = 200;
     limitHistoryMem = 20000;
-    logHistory = [];
+    logHistory:LogMessage[] = [];
     lastLogId = 0;
+    
+    async getSearch(search:any){
+        // TODO search full History
+        return {}
+
+    }
     
 
     readState(objectId) {
@@ -82,8 +102,9 @@ export class SyncLog extends SyncObject {
         }
         this.endReadState(objectId, { logList: [] });
     }
-    pushMessage(id:number, time:number, severity: string, topic: string, text: string,  raw: any) {
-            let message = {
+    pushMessage(time:number, severity: string, topic: string, text: string,  raw: any) {
+        let id = this.lastLogId++;
+            let message:LogMessage = {
                 id:id,
                 time: time,
                 severity,
@@ -106,6 +127,7 @@ export class SyncLog extends SyncObject {
             state.lastLogId = message.id;
 
             this.setState(state);
+        return id;
     }
 }
 

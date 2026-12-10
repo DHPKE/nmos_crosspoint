@@ -16,7 +16,7 @@ const { parseTrigger } = require("../dist/lib/rawPanel/rawPanelConnection");
 // ---------------------------------------------------------------- fixtures
 
 function flow(id, num, type, extra = {}) {
-    return { id, num, type, name: id, alias: "", connectedFlow: "", available: true, ...extra };
+    return { id, num, type, name: id, alias: "", connectedFlowId: "", available: true, ...extra };
 }
 function emptyGroups() {
     return { audio: [], audiochannel: [], video: [], data: [], websocket: [], mqtt: [], unknown: [] };
@@ -40,8 +40,8 @@ function makeState() {
                 audio: [flow("nmos_cam2_a", 1, "audio")],
             }),
             device("nmos_mon", 10, "MON Bühne", {}, {
-                video: [flow("nmos_mon_v", 1, "video", { connectedFlow: "nmos_cam1_v" })],
-                audio: [flow("nmos_mon_a", 1, "audio", { connectedFlow: "nmos_cam1_a" })],
+                video: [flow("nmos_mon_v", 1, "video", { connectedFlowId: "nmos_cam1_v" })],
+                audio: [flow("nmos_mon_a", 1, "audio", { connectedFlowId: "nmos_cam1_a" })],
                 data: [flow("nmos_mon_d", 1, "data")],
             }),
         ],
@@ -130,7 +130,7 @@ test("presets: save, tally, smart recall, diff, duplicate, export/import", () =>
         assert.deepEqual(pm.getStatus().active, [p.id]);
 
         // routing changes -> preset no longer active, recall only touches what differs
-        state.devices[2].receivers.video[0].connectedFlow = "nmos_cam2_v";
+        state.devices[2].receivers.video[0].connectedFlowId = "nmos_cam2_v";
         pm.updateStatus(state);
         assert.deepEqual(pm.getStatus().active, []);
         let r = pm.resolve(p.id, state, true);
@@ -483,7 +483,7 @@ test("presets skip offline endpoints with a warning and don't store offline rece
         assert.ok(!p.connections.some((c) => c.destinationId === "nmos_old_v"));
         // destination goes offline after saving
         state.devices[2].available = false;
-        state.devices[2].receivers.video[0].connectedFlow = "nmos_cam2_v";
+        state.devices[2].receivers.video[0].connectedFlowId = "nmos_cam2_v";
         let r = pm.resolve(p.id, state, true);
         assert.equal(r.multiple.length, 0);
         assert.ok(r.warnings.every((w) => /offline/.test(w)));
@@ -672,4 +672,56 @@ test("missing registry binary falls back to static / mDNS registries", () => {
     assert.deepEqual(added, ["10.1.1.201:80"]);
     c.setIntegratedRegistry(null); // repeated state events: no churn
     assert.deepEqual(added, ["10.1.1.201:80"]);
+});
+
+// ---------------------------------------------------------------- upstream merge (Dec 2026)
+
+test("SDP legs: multicast, source filter, unicast and 2022-7", () => {
+    const { sdpTransportLegs } = require("../dist/lib/nmosConnector");
+    const sdp = [
+        "v=0", "o=- 1 1 IN IP4 10.0.0.5", "s=x", "t=0 0",
+        "m=video 5004 RTP/AVP 96", "c=IN IP4 239.1.1.1/32",
+        "a=source-filter: incl IN IP4 239.1.1.1 10.0.0.5", "a=rtpmap:96 raw/90000",
+        "m=video 5006 RTP/AVP 96", "c=IN IP4 239.2.1.1/32", "a=rtpmap:96 raw/90000",
+        "",
+    ].join("\r\n");
+    assert.deepEqual(sdpTransportLegs(sdp), [
+        { multicast_ip: "239.1.1.1", destination_port: 5004, source_ip: "10.0.0.5" },
+        { multicast_ip: "239.2.1.1", destination_port: 5006, source_ip: "" },
+    ]);
+    const uni = ["v=0", "o=- 1 1 IN IP4 10.0.0.5", "s=x", "c=IN IP4 10.0.0.7", "t=0 0", "m=audio 5004 RTP/AVP 97", ""].join("\r\n");
+    assert.deepEqual(sdpTransportLegs(uni), [{ multicast_ip: "", destination_port: 5004, source_ip: "" }]);
+    assert.deepEqual(sdpTransportLegs(""), []);
+});
+
+test("identical registry grains do not refetch SDP / active (request storm, upstream #16)", async () => {
+    const { NmosRegistryConnector } = require("../dist/lib/nmosConnector");
+    let c = Object.create(NmosRegistryConnector.prototype);
+    c.nmosState = { nodes: {}, devices: {}, sources: {}, senders: {}, receivers: {}, flows: {}, senderActiveData: {}, channelmapping: {}, sendersManifestDetail: {} };
+    c.subscriptionPaths = {};
+    c.registryVersionList = ["v1.3", "v1.2"];
+    c.syncNmos = { setState() {} };
+    c.updateCrosspoint = () => {};
+    c.updateNewNmosItemTimer = null;
+    c.pendingFetches = new Map();
+    let fetches = { sdp: 0, active: 0 };
+    c.getSenderManifestData = () => { fetches.sdp++; };
+    c.getSenderActive = () => { fetches.active++; };
+    let msg = (version, n = 50) => ({
+        grain: { topic: "/senders/", data: Array.from({ length: n }, (_, i) => ({ path: "s" + i, post: { id: "s" + i, version } })) },
+    });
+    const A = "http://127.0.0.1:8010";
+    c.updateState(msg("1"), "v1.3", A + "_/senders_v1.3", A, true);
+    c.updateState(msg("1"), "v1.3", A + "_/senders_v1.3", A, false); // same grain again: debounced
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(fetches.sdp, 50);
+    assert.equal(fetches.active, 50);
+    c.updateState(msg("1"), "v1.3", A + "_/senders_v1.3", A, true); // identical resync: nothing
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(fetches.sdp, 50);
+    c.updateState({ grain: { topic: "/senders/", data: [{ path: "s3", post: { id: "s3", version: "2" } }] } }, "v1.3", A + "_/senders_v1.3", A, false);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(fetches.sdp, 51); // version bump = possibly new SDP
+    assert.equal(fetches.active, 51);
+    for (let t of c.pendingFetches.values()) clearTimeout(t); // drop the 5 s late fetches
 });

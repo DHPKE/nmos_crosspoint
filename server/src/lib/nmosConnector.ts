@@ -3,7 +3,7 @@
     Copyright (C) 2021 Johannes Grieb
 */
 
-import * as WebSocket from "ws";
+import WebSocket from "ws";
 import axios from "axios";
 import { SyncObject } from "./SyncServer/syncObject";
 import { Subject } from "rxjs";
@@ -35,7 +35,9 @@ export class NmosRegistryConnector {
         this.hookCallbackList[type].push(callback);
         if(NmosRegistryConnector.instance){
             Object.keys(NmosRegistryConnector.instance.nmosState[type]).forEach((item)=>{
-                callback(item, NmosRegistryConnector.instance.nmosState[type][item]);
+                if(NmosRegistryConnector.instance){
+                    callback(item, NmosRegistryConnector.instance.nmosState[type][item]);
+                }
             });
         }
     }
@@ -44,7 +46,7 @@ export class NmosRegistryConnector {
         this.modifierCallbackList[type].push(callback);
     }
 
-    static hookCallbackList = {
+    static hookCallbackList:any = {
         "nodes" : [],
         "devices" : [],
         "sources" : [],
@@ -54,7 +56,7 @@ export class NmosRegistryConnector {
         "sendersManifestDetail":[]
     }
 
-    static modifierCallbackList = {
+    static modifierCallbackList:any = {
         "nodes" : [],
         "devices" : [],
         "sources" : [],
@@ -279,7 +281,7 @@ export class NmosRegistryConnector {
         this.getSubscription(url, "/flows");
     }
 
-    private mdnsQueryInterval = null;
+    private mdnsQueryInterval:NodeJS.Timeout|null = null;
     private mdnsBrowser: any = null;
     private registryVersionList = ["v1.3","v1.2"];
     private connectVersionList = ["v1.1", "v1.0"];
@@ -497,12 +499,34 @@ export class NmosRegistryConnector {
     }
 
     updateNewNmosItemTimer:any|null = null;
+
+    private pendingFetches = new Map<string, NodeJS.Timeout>();
+    /** Run fn after delay; a newer request for the same key replaces the pending one. */
+    private scheduleFetch(key:string, delay:number, fn:()=>any){
+        let old = this.pendingFetches.get(key);
+        if (old) {
+            clearTimeout(old);
+        }
+        this.pendingFetches.set(key, setTimeout(() => {
+            this.pendingFetches.delete(key);
+            try {
+                let p = fn();
+                if (p && typeof p.catch == "function") {
+                    p.catch(() => {});
+                }
+            } catch (e) {}
+        }, delay));
+    }
+
     private updateState(message: any, version:string, subKey:string = "", registryUrl:string = "", initialSync:boolean = false) {
         //console.log("updates from registry: " + message.type)
         let newItem = false;
         let type = "";
         let changes = false;
         let changesConnect = false;
+        // paths whose content really changed (new, any diff incl. version, removed);
+        // only these trigger SDP / active fetches (upstream issue #16: request storm)
+        let touched = new Set<string>();
         try {
             type = (message.grain.topic as string).split("/").join("");
         } catch (e) {}
@@ -565,6 +589,7 @@ export class NmosRegistryConnector {
                                 }else{
                                     newItem = true;
                                     changes = true;
+                                    touched.add(g.path);
                                 }
 
                                 postData["_sourceVersion"] = version;
@@ -576,6 +601,10 @@ export class NmosRegistryConnector {
 
                                 if(!newItem){
                                     let diff = jsonpatch.compare(this.nmosState[type][g.path], postData);
+                                    if(diff.length > 0){
+                                        // a version bump alone can mean a new SDP behind manifest_href
+                                        touched.add(g.path);
+                                    }
                                     if(diff.length == 0){
                                         // nothing
                                     }else if(diff.length == 1 &&  diff[0].op == "replace" && diff[0].path == "/version"){
@@ -595,7 +624,7 @@ export class NmosRegistryConnector {
                                 }
 
                                 this.nmosState[type][g.path] = postData;
-                                
+
                             }
 
                         }
@@ -605,14 +634,17 @@ export class NmosRegistryConnector {
                             if(this.nmosState[type][g.path]["_sourceVersion"] == version && (!registryUrl || this.nmosState[type][g.path]["_sourceRegistry"] == registryUrl)){
                                 delete this.nmosState[type][g.path];
                                 changes = true;
+                                touched.add(g.path);
                             }
                         } catch (e) {}
                     }
                 }
             });
         }
-        // TODO
-        //fs.writeFileSync("./state/devnmosstate/devnmosstate.json", JSON.stringify(this.nmosState));
+        if(!changes && touched.size == 0){
+            // identical re-send (e.g. resync after reconnect): nothing to publish or fetch
+            return;
+        }
         this.syncNmos.setState(this.nmosState);
         if(newItem){
             if(this.updateNewNmosItemTimer){
@@ -634,24 +666,20 @@ export class NmosRegistryConnector {
         }
 
         
-                message.grain.data.forEach((g: any) => {
-
-
-                    if (type == "senders" || type == "flows") {
-                        setTimeout(()=>{
-                            this.getSenderManifestData(type, g);
-                        },200);
-                        setTimeout(()=>{
-                            this.getSenderManifestData(type, g);
-                        },5000);
-                    }
-
-                    if(type == "senders"){
-                        setTimeout(()=>{
-                            this.getSenderActive(type, g);
-                        },100);
-                    }
-                });
+        if (type == "senders" || type == "flows") {
+            for (let g of message.grain.data || []) {
+                if (!g || typeof g.path != "string" || !touched.has(g.path)) {
+                    continue;
+                }
+                let key = type + "_" + g.path;
+                // Debounced per resource: repeated grains within the delay collapse into one request.
+                this.scheduleFetch(key + "_sdp", 200, () => this.getSenderManifestData(type, g));
+                this.scheduleFetch(key + "_sdp_late", 5000, () => this.getSenderManifestData(type, g));
+                if (type == "senders") {
+                    this.scheduleFetch(key + "_active", 100, () => this.getSenderActive(type, g));
+                }
+            }
+        }
 
 
         
@@ -664,8 +692,8 @@ export class NmosRegistryConnector {
             // TODO: other versions
             if(c.type=="urn:x-nmos:control:cm-ctrl/v1.0"){
                 try{
-                    let io = await axios.get(c.href + "/io");
-                    let map = await axios.get(c.href + "/map/active");
+                    let io = await axios.get(c.href + "/io", {timeout: 5000});
+                    let map = await axios.get(c.href + "/map/active", {timeout: 5000});
 
                     for(let k in io.data.outputs){
 
@@ -692,7 +720,7 @@ export class NmosRegistryConnector {
                     cmLoaded = true;
                     
 
-                }catch(e){
+                }catch(e:any){
                     //console.log(e);
                 }
             }
@@ -739,34 +767,37 @@ export class NmosRegistryConnector {
                     }catch(e){}
 
                     
-                    if (manifest_href && active && senderId) {
-                        //console.log("----- load manifest for "+label)
-                        axios.get(g.post.manifest_href).then(response => {
+                    // request all SDP files, from inactive senders too
+                    // If inactive, ignore errors.
+                    if (manifest_href && senderId) {
+                        axios.get(g.post.manifest_href, {timeout: this.getTimeout("manifestTimeout", 5000)}).then(response => {
                             if(response.data.length > 10){
                                 // TODO Check for BAD SDP Files, is this already enough, more than 10 chars and more than 0 flows
                                 let sdp = sdpTransform.parse(response.data);
                                 sdp["_RAWSDP"] = response.data;
-                                if(sdp.media.length == 0){
-                                    SyncLog.log("warn", "NMOS", "Got BAD SDP File for Flow: " + label + " ( ID: " + senderId +" )")  
-                                    try{
-                                        // TODO Test
-                                        delete this.nmosState["sendersManifestDetail"][senderId];
-                                        this.syncNmos.setState(this.nmosState);
-                                    }catch(e){}
-                                }else{
-                                    if(this.nmosState["sendersManifestDetail"][senderId] && this.nmosState["sendersManifestDetail"][senderId]._RAWSDP && this.nmosState["sendersManifestDetail"][senderId]._RAWSDP.length > 10 ){
-                                        if(this.nmosState["sendersManifestDetail"][senderId]._RAWSDP != sdp["_RAWSDP"]){
-                                            this.reconnectOnChanges(senderId);
-                                        }
+
+                                // Check if reconnect is needed, basically only if SDP file has changed, not for new SDP files without data.
+                                let previous = this.nmosState["sendersManifestDetail"][senderId];
+                                if(sdp.media.length > 0 && active && previous && previous._RAWSDP && previous._RAWSDP.length > 10){
+                                    if(previous._RAWSDP != sdp["_RAWSDP"]){
+                                        this.reconnectOnChangesFromSdp(senderId);
                                     }
-                                    this.nmosState["sendersManifestDetail"][senderId] = sdp;
-                                    this.syncNmos.setState(this.nmosState);
-                                    this.updateCrosspoint();
                                 }
+                                
+                                // log debug info when a active sender reports 
+                                if(sdp.media.length < 1 && active){
+                                    SyncLog.log("warn", "NMOS", "Got BAD SDP File (no media info) for Flow: " + label + " ( ID: " + senderId +" )")
+                                }
+                                // write new Data to state
+                                this.nmosState["sendersManifestDetail"][senderId] = sdp;
+                                this.syncNmos.setState(this.nmosState);
+                                this.updateCrosspoint();
                             }else{
-                                SyncLog.log("warn", "NMOS", "Got BAD SDP File for Flow: " + label + " ( ID: " + senderId +" )")    
+                                //SDP files with less than 10 characters are always bad
+                                if(active){
+                                    SyncLog.log("warn", "NMOS", "Got BAD SDP File (file too small) for Flow: " + label + " ( ID: " + senderId +" )")
+                                }
                                 try{
-                                    // TODO Test
                                     delete this.nmosState["sendersManifestDetail"][senderId];
                                 }catch(e){}
                             }
@@ -796,27 +827,31 @@ export class NmosRegistryConnector {
                 // add or update element
                 if (typeof g.post == "object") {
 
-                    let active_href = [];
+                    let active_href:string[] = [];
                     let senderId = "";
-                    let sender = null;
-                    let device = null;
+                    let sender:any|null = null;
+                    let device:any|null = null;
 
 
                     try{
                         senderId = g.path;
                         sender = g.post;
-                        device = this.nmosState.devices[sender.device_id];
+                        if(sender && sender.device_id ){
+                            device = this.nmosState.devices[sender.device_id];
+                        }else{
+                            SyncLog.log("warn", "NMOS", "Can not get active configuration of sender, device ID not provided")
+                            return;
+                        }
 
-                        device.controls.forEach((c)=>{
-                            if(c.type == "urn:x-nmos:control:sr-ctrl/v1.0" ){
-                                let href = c.href;
-                                if(href[href.length-1] != "/"){
-                                    href += "/";
-                                }
-                                href += "single/senders/"+senderId+"/active/";
-                                active_href.push(href)
+                        // Every advertised IS-05 control, newest first (v1.2-only resources such as
+                        // MXL senders answer 409 on older versions); the next is tried on failure.
+                        for(let ctrl of this.connectionHrefs(device)){
+                            let href = ctrl.href;
+                            if(href[href.length-1] !== "/"){
+                                href += "/";
                             }
-                        });
+                            active_href.push(href + "single/senders/"+senderId+"/active/");
+                        }
                         
                         
                     }catch(e){}
@@ -827,10 +862,10 @@ export class NmosRegistryConnector {
 
                     for(let href of active_href){
                         try{
-                            let response = await axios.get(href);
+                            let response = await axios.get(href, {timeout: this.getTimeout("manifestTimeout", 5000)});
                             this.nmosState.senderActiveData[senderId] = response.data;
                             return;
-                        }catch(e){
+                        }catch(e:any){
                             SyncLog.log("warn", "NMOS", "Can not get active configuration of sender:",{error: e.message, href : href});
                         }
                     }
@@ -903,8 +938,10 @@ export class NmosRegistryConnector {
         return subs.every((c)=>this.connections[c].ws && this.connections[c].ws.readyState == WebSocket.OPEN);
     }
 
-    reconnectOnChanges(senderId:string){
-        CrosspointAbstraction.instance.reconnectOnChangesFromNmos(senderId);
+    reconnectOnChangesFromSdp(senderId:string){
+        if(CrosspointAbstraction.instance){
+            CrosspointAbstraction.instance.reconnectOnChangesFromSdp(senderId);
+        }
     }
 
     /** Read a timeout (ms) from settings.nmos, falling back to a sane default. */
@@ -1062,31 +1099,34 @@ export class NmosRegistryConnector {
 
     async makeConnection(receiverId:string, senderInfo: CrosspointConnectionSenderInfo){
 
+        let disconnect = senderInfo.senderId == "disconnect";
         if(senderInfo.error != ""){
             SyncLog.log("warning", "NMOS Connect", "No valid sender Info: " + senderInfo.error);
             throw new Error(senderInfo.error);
         }
 
+        // IS-05 v1.x: `requested_time` MUST NOT be supplied for
+        // `activate_immediate` activations. Sending `null` works on most
+        // devices but strict implementations (Merging Anubis) reject the
+        // whole PATCH with HTTP 500. So we leave it absent.
         let patch: any = {
-            activation: { 
+            activation: {
                 mode: "activate_immediate",
-                requested_time: null,
              },
             transport_params: [],
+            master_enable: !disconnect,
         };
 
-        
 
-        if(senderInfo.senderId == "disconnect"){
-            //
-        }else{
+
+        if(!disconnect){
             patch.sender_id = senderInfo.senderId;
         }
 
         let deviceId
-        let device 
-        let nodeId 
-        let node 
+        let device
+        let nodeId
+        let node
         let receiver
         try{
             receiver = this.nmosState.receivers[receiverId]
@@ -1094,7 +1134,7 @@ export class NmosRegistryConnector {
             device = this.nmosState.devices[deviceId];
             nodeId = device.node_id;
             node = this.nmosState.nodes[nodeId];
-        }catch(e){
+        }catch(e:any){
             SyncLog.log("warning", "NMOS Connect", "Receiver with ID: "+receiverId+" is not available in NMOS");
             throw new Error("NMOS: Receiver not available. (Offline?)");
         }
@@ -1115,13 +1155,29 @@ export class NmosRegistryConnector {
                 patch.transport_params.push(receiverIsRtp ? { rtp_enabled: false } : {});
             }
         }else if(senderIsRtp){
+            // Explicit transport_params per leg from the SDP (upstream fix for strict receivers,
+            // e.g. Merging Anubis): receiver legs without a matching m= block are disabled
+            // instead of left on "auto". If the SDP can not be parsed, fall back to "auto".
+            let sdpLegs = sdpTransportLegs(senderInfo.manifestFile);
             let interfaceCount = Math.min(senderInfo.interfaces.length, legs);
             for(let i = 0; i < legs; i++){
-                // legs the sender does not have (ST 2022-7 receiver, single leg sender) are left alone
-                patch.transport_params.push(i < Math.max(1, interfaceCount) ? {interface_ip:"auto", rtp_enabled:true} : {});
+                if(sdpLegs.length > 0){
+                    if(i < sdpLegs.length){
+                        let leg:any = { destination_port: sdpLegs[i].destination_port, rtp_enabled: true };
+                        if(sdpLegs[i].multicast_ip){ leg.multicast_ip = sdpLegs[i].multicast_ip; }
+                        if(sdpLegs[i].source_ip){ leg.source_ip = sdpLegs[i].source_ip; }
+                        patch.transport_params.push(leg);
+                    }else{
+                        patch.transport_params.push({ rtp_enabled: false });
+                    }
+                }else{
+                    // legs the sender does not have (ST 2022-7 receiver, single leg sender) are left alone
+                    patch.transport_params.push(i < Math.max(1, interfaceCount) ? {interface_ip:"auto", rtp_enabled:true} : {});
+                }
             }
             let manifest = senderInfo.manifestFile;
             if(this.settings.fixSdpBugs){
+                // UNSPECIFIED is valid in newer NMOS Specifications. Still some devices reject patch when receiving this
                 manifest = manifest.replace("colorimetry=UNSPECIFIED;", "colorimetry=BT709;");
                 manifest = manifest.replace("TCS=UNSPECIFIED;", "TCS=SDR;");
             }
@@ -1134,27 +1190,7 @@ export class NmosRegistryConnector {
             patch.transport_params = null;
         }
 
-        if(senderInfo.senderId == "disconnect"){
-            patch.master_enable = false;
-        }else{
-            patch.master_enable = true;
-        }
-        // Warum ????
 
-        //if (receiver.subscription.active) {
-        //if (!receiverInformation.active.master_enable) {
-            //if(senderInfo.senderId == "disconnect"){
-            //    patch.master_enable = false;
-            //}else{
-            //
-            //}
-        //}else{
-            //if(senderInfo.senderId == "disconnect"){
-            //    
-            //}else{
-            //    patch.master_enable = true;
-            //}
-        //}
 
         let controlHrefs = this.connectionHrefs(device);
 
@@ -1301,67 +1337,52 @@ export class NmosRegistryConnector {
             let device = this.nmosState.devices[sender.device_id];
             let controlHrefs = this.connectionHrefs(device);
 
+
+
+            let legCount = 1;
+            if(Array.isArray(sender.interface_bindings) && sender.interface_bindings.length > 0){
+                legCount = sender.interface_bindings.length;
+            }
+            let senderIsRtp = shortTransport(sender.transport).startsWith("rtp");
+
+            // requested_time is left out for activate_immediate (strict devices reject null)
             let patch:any = {
                 "receiver_id": null,
-                "master_enable": true,
+                "master_enable": !disable,
                 "activation": {
                     "mode": "activate_immediate",
-                    "requested_time": null,
                 },
-                "transport_params": [
-                    {
-                        "rtp_enabled": true,
-                    },
-                    {
-                        "rtp_enabled": true,
-                    }
-                ]
+                // rtp_enabled only exists on RTP senders
+                transport_params: Array.from(
+                    { length: legCount },
+                    () => (senderIsRtp ? { rtp_enabled: !disable } : {})
+                )
             };
 
-            if(disable){
-                patch = {
-                    "receiver_id": null,
-                    "master_enable": false,
-                    "activation": {
-                        "mode": "activate_immediate",
-                        "requested_time": null,
-                    },
-                    "transport_params": [
-                        {
-                            "rtp_enabled": false,
-                        },
-                        {
-                            "rtp_enabled": false,
-                        }
-                    ]
-                };
-            }
 
 
             for(let href of controlHrefs){
                 // TODO, version specific things
-                let fixSlash = ""
-                if(href.href[href.href.length-1] == "/"){
+                let fixSlash = "/"
+                if(href.href.endsWith("/")){
                     fixSlash = ""
-                }else{
-                    fixSlash = "/"
                 }
                 let patchHref = href.href + fixSlash + "single/senders/" + senderId + "/staged";
                 try{
                     await axios.patch(patchHref, patch, {timeout:this.getTimeout("patchTimeout", 10000)});
-                    SyncLog.log("success", "nmos", "Successfully enabled: "+senderId, {href:patchHref, data:patch})
+                    SyncLog.log("success", "nmos", "Successfully "+ (disable?"disabled":"enabled") + ": "+senderId, {href:patchHref, data:patch})
                     return;
-                }catch(e){
+                }catch(e:any){
                     if (axios.isAxiosError(e)) {
                         if(e.code == "ETIMEDOUT"){
                             // NEXT
-                            SyncLog.log("info", "nmos", "Patch on "+senderId+" timed out, trying next.");
+                            SyncLog.log("info", "nmos", "Toggle Flow Active: Patch on "+senderId+" timed out, trying next.");
                         }else{
                             // TODO....
                             if(e.code == "ERR_BAD_REQUEST"){
-                                SyncLog.log("error", "nmos", "Sender "+senderId+" returned Error: "+e.code,{controlHrefs,failedControl:patchHref,patch, error:e.response.data,});
+                                SyncLog.log("error", "nmos", "Toggle Flow Active: Sender "+senderId+" returned Error: "+e.code,{controlHrefs,failedControl:patchHref,patch, error:e.response?.data,});
                             }else{
-                                SyncLog.log("error", "nmos", "Sender "+senderId+" returned Error: "+e.code,{controlHrefs,failedControl:patchHref,patch, message:e.message});
+                                SyncLog.log("error", "nmos", "Toggle Flow Active: Sender "+senderId+" returned Error: "+e.code,{controlHrefs,failedControl:patchHref,patch, message:e.message});
                             }
                             return;
                         }
@@ -1370,10 +1391,63 @@ export class NmosRegistryConnector {
                     }
                 }
             }
-        }catch(e){
+        }catch(e:any){
 
         }
 
+    }
+
+
+    /**
+     * Toggle a receiver's master_enable flag. Used by the Details page
+     * to activate / deactivate a receiver without changing its current
+     * sender subscription (sender_id and transport_file stay in place).
+     */
+    async enableReceiver(receiverId:string, disable=false){
+        try{
+            let receiver = this.nmosState.receivers[receiverId];
+            if(!receiver){
+                SyncLog.log("warning", "NMOS", "Cannot toggle receiver, unknown id: " + receiverId);
+                return;
+            }
+            let device = this.nmosState.devices[receiver.device_id];
+            let controlHrefs = this.connectionHrefs(device);
+
+            let patch:any = {
+                master_enable: !disable,
+                activation: {
+                    mode: "activate_immediate",
+                }
+            };
+
+            for(let href of controlHrefs){
+                let fixSlash = "/"
+                if(href.href.endsWith("/")){
+                    fixSlash = ""
+                }
+                let patchHref = href.href + fixSlash + "single/receivers/" + receiverId + "/staged";
+                try{
+                    await axios.patch(patchHref, patch, {timeout:30000});
+                    SyncLog.log("success", "nmos", "Successfully " + (disable?"disabled":"enabled") + " receiver: " + receiverId, {href:patchHref, data:patch});
+                    return;
+                }catch(e:any){
+                    if(axios.isAxiosError(e)){
+                        if(e.code == "ETIMEDOUT"){
+                            SyncLog.log("info", "nmos", "Toggle Receiver Active: Patch on " + receiverId + " timed out, trying next.");
+                        }else{
+                            if(e.code == "ERR_BAD_REQUEST"){
+                                SyncLog.log("error", "nmos", "Toggle Flow Active: Sender "+receiverId+" returned Error: "+e.code,{controlHrefs,failedControl:patchHref,patch, error:e.response?.data,});
+                            }else{
+                                SyncLog.log("error", "nmos", "Toggle Flow Active: Sender "+receiverId+" returned Error: "+e.code,{controlHrefs,failedControl:patchHref,patch, message:e.message});
+                            }
+                            return;
+                        }
+                    }else{
+                        return;
+                    }
+                }
+            }
+        }catch(e){}
     }
 
 
@@ -1384,25 +1458,94 @@ export class NmosRegistryConnector {
             let device = this.nmosState.devices[sender.device_id];
             let controlHrefs = this.connectionHrefs(device);
 
+            // Determine number of legs the sender actually advertises.
+            let legCount = 1;
+
+            try{
+                if(Array.isArray(sender.interface_bindings) && sender.interface_bindings.length > 0){
+                    legCount = sender.interface_bindings.length;
+                }
+                // When present, the cached senderActive Data is used
+                let activeData = this.nmosState.senderActiveData[senderId];
+                if(activeData && Array.isArray(activeData.transport_params) && activeData.transport_params.length > 0){
+                    legCount = activeData.transport_params.length;
+                }
+            }catch(e){}
+
+            // Also stretch the array if the requested index demands it
+            if(Array.isArray(data.legs)){
+                data.legs.forEach((l:any)=>{
+                    if(typeof l.index === "number" && l.index + 1 > legCount){
+                        legCount = l.index + 1;
+                    }
+                });
+            }
+
+            let transportParams:any[] = [];
+            for(let i=0;i<legCount;i++){
+                transportParams.push({});
+            }
+
+            // Preserve the sender's current master_enable across the PATCH.
+            // Per IS-05 a missing field means "leave unchanged", but some
+            // firmwares (notably Merging Anubis) misread the omission and
+            // deactivate the sender when only transport_params change. By
+            // echoing back whatever subscription.active is right now we
+            // make the behaviour deterministic across vendors.
+
+            // Fallback, If current master enabled can not be determined, omit value.
+
             let patch:any = {
                 "receiver_id": null,
                 "activation": {
                     "mode": "activate_immediate",
-                    "requested_time": null,
                 },
-                "transport_params": [
-                    {
-                        
-                    },
-                    {
-                       
-                    }
-                ]
+                "transport_params": transportParams
             };
 
+            try{
+                let s:any = this.nmosState.senders[senderId];
+                if(s && s.subscription){
+                    patch["master_enable"] =  s.subscription.active;
+                }
+
+                
+                // Also consult the cached IS-05 active snapshot — its
+                // master_enable is authoritative when present.
+                let active:any = this.nmosState.senderActiveData[senderId];
+                if(active && typeof active.master_enable === "boolean"){
+                    patch["master_enable"] = active.master_enable;
+                }
+            }catch(e){}
+
+            
+
+            let meaningfulChange = false;
             data.legs.forEach((l)=>{
-                patch.transport_params[l.index] = {destination_ip:l.multicast, source_ip:"auto"}
+
+                let leg:any = {source_ip:"auto"};
+                if(l.multicast !== undefined && l.multicast !== null && l.multicast !== ""){
+                    leg.destination_ip = l.multicast;
+                    meaningfulChange = true;
+                }
+                if(l.port !== undefined && l.port !== null && l.port !== ""){
+                    let p = parseInt(""+l.port);
+                    if(!isNaN(p) && p > 0 && p < 65536){
+                        leg.destination_port = p;
+                        meaningfulChange = true;
+                    }
+                }
+                patch.transport_params[l.index] = leg;
             });
+
+            // Last-line-of-defence: never send a PATCH that would only set
+            // `source_ip: "auto"` on every leg. Such a no-op PATCH causes the
+            // reconcile loop to fire forever because nothing on the device
+            // changes.
+            if(!meaningfulChange){
+                SyncLog.log("warn", "nmos", "Refusing to send empty setFlowMulticast PATCH for " + senderId + " (no destination_ip / destination_port).");
+                return;
+            }
 
             
 
@@ -1425,9 +1568,10 @@ export class NmosRegistryConnector {
                         this.getSenderManifestData("senders", {path:senderId, post:sender});
                     },1000);
 
+                    // TODO optional: force follow of receivers on changed multicasts
 
                     return;
-                }catch(e){
+                }catch(e:any){
                     if (axios.isAxiosError(e)) {
                         if(e.code == "ETIMEDOUT"){
                             // NEXT
@@ -1435,7 +1579,7 @@ export class NmosRegistryConnector {
                         }else{
                             // TODO....
                             if(e.code == "ERR_BAD_REQUEST"){
-                                SyncLog.log("error", "nmos", "Sender "+senderId+" returned Error: "+e.code,{controlHrefs,failedControl:patchHref,patch, error:e.response.data,});
+                                SyncLog.log("error", "nmos", "Sender "+senderId+" returned Error: "+e.code,{controlHrefs,failedControl:patchHref,patch, error:e?.response?.data,});
                             }else{
                                 SyncLog.log("error", "nmos", "Sender "+senderId+" returned Error: "+e.code,{controlHrefs,failedControl:patchHref,patch, message:e.message});
                             }
@@ -1446,7 +1590,7 @@ export class NmosRegistryConnector {
                     }
                 }
             }
-        }catch(e){
+        }catch(e:any){
 
         }
 
@@ -1455,7 +1599,7 @@ export class NmosRegistryConnector {
 
     private getOne(hrefList: string[]) {
         return new Promise((resolve, reject) => {
-            let promises = [];
+            let promises:Promise<any>[] = [];
             hrefList.forEach((href) => {
                 // One request per href (previously every href was requested twice).
                 let p = axios.get(href, {timeout: this.getTimeout("queryTimeout", 5000)});
@@ -1520,4 +1664,41 @@ export function shortTransport(urn:string){
         return t == "rtp.mcast" ? "rtp.mcast" : "rtp";
     }
     return t;
+}
+
+
+/**
+ * Transport parameters per media block (= leg) of an SDP file: multicast group (only when the
+ * address really is multicast), destination port and source filter. Empty list when the SDP can
+ * not be parsed or has no media.
+ */
+export function sdpTransportLegs(manifest:string){
+    let legs:{multicast_ip:string, destination_port:number, source_ip:string}[] = [];
+    try{
+        let parsed:any = sdpTransform.parse(manifest || "");
+        if(!parsed || !Array.isArray(parsed.media)){
+            return legs;
+        }
+        for(let m of parsed.media){
+            let destIp = "";
+            let srcIp = "";
+            if(m.sourceFilter && m.sourceFilter.destAddress){
+                destIp = "" + m.sourceFilter.destAddress;
+                srcIp = ("" + (m.sourceFilter.srcList || "")).split(" ")[0];
+            }else if(m.connection && m.connection.ip){
+                destIp = ("" + m.connection.ip).split("/")[0];
+            }else if(parsed.connection && parsed.connection.ip){
+                destIp = ("" + parsed.connection.ip).split("/")[0];
+            }
+            let multicast = /^(22[4-9]|23\d)\./.test(destIp) || /^ff/i.test(destIp);
+            legs.push({
+                multicast_ip: multicast ? destIp : "",
+                destination_port: (typeof m.port === "number" && m.port > 0) ? m.port : 5004,
+                source_ip: srcIp,
+            });
+        }
+    }catch(e){
+        return [];
+    }
+    return legs;
 }
