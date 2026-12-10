@@ -354,19 +354,50 @@ export class NmosRegistryConnector {
         } catch (e) {}
     }
 
+    private retryTimers: { [key: string]: NodeJS.Timeout } = {};
+
+    private isIntegratedUrl(url: string) {
+        return !!this.integrated && url == "http://" + this.integrated.ip + ":" + this.integrated.port;
+    }
+
     private retrySubscription(nmosRegistryUrl: string, resource: string, version: string) {
         if (this.stoppedRegistries.has(nmosRegistryUrl)) {
             return;
         }
         let key = nmosRegistryUrl + "_" + resource + "_" + version;
-        // 1 s, 2 s, 4 s ... 10 s. Fast enough to follow a registry restart, cheap when it is down.
-        let delay = this.retryDelay[key] || 1000;
-        this.retryDelay[key] = Math.min(delay * 2, 10000);
-        setTimeout(() => {
+        if (this.retryTimers[key]) {
+            return;
+        }
+        // Remote registries: 1 s, 2 s, 4 s ... 10 s. The integrated registry is local, retrying
+        // costs nothing, and a late subscription leaves the model incomplete (e.g. senders known
+        // but not their node): retry every 500 ms.
+        let delay = this.retryDelay[key] || (this.isIntegratedUrl(nmosRegistryUrl) ? 500 : 1000);
+        this.retryDelay[key] = this.isIntegratedUrl(nmosRegistryUrl) ? 500 : Math.min(delay * 2, 10000);
+        this.retryTimers[key] = setTimeout(() => {
+            delete this.retryTimers[key];
             if (!this.stoppedRegistries.has(nmosRegistryUrl)) {
                 this.getVersionSubscription(nmosRegistryUrl, resource, version);
             }
         }, delay);
+    }
+
+    /**
+     * Re-subscribe now to every subscription of a registry that is waiting for a retry
+     * (called when the integrated registry is running again), instead of waiting for back-off.
+     */
+    reconnectNow(ip: string, port: number) {
+        const url = "http://" + ip + ":" + port;
+        for (let key of Object.keys(this.retryTimers)) {
+            if (!key.startsWith(url + "_")) {
+                continue;
+            }
+            clearTimeout(this.retryTimers[key]);
+            delete this.retryTimers[key];
+            this.retryDelay[key] = 0;
+            let rest = key.slice(url.length + 1); // "/nodes_v1.3"
+            let i = rest.lastIndexOf("_");
+            this.getVersionSubscription(url, rest.slice(0, i), rest.slice(i + 1));
+        }
     }
 
     private getVersionSubscription(nmosRegistryUrl: string, resource: string, version:string){
@@ -415,7 +446,7 @@ export class NmosRegistryConnector {
                 this.retrySubscription(nmosRegistryUrl, resource, version);
             };
             ws.onopen = () => {
-                this.retryDelay[fullResource] = 1000;
+                this.retryDelay[fullResource] = 0; // next retry starts at the per-registry default
                 // Detect half-open connections (registry host gone, cable pulled): without this
                 // the socket can stay "open" forever while no updates arrive.
                 conn.heartbeat = setInterval(() => {
@@ -977,17 +1008,18 @@ export class NmosRegistryConnector {
         let sender
         let flow 
         let manifest
-        try{
-            sender = this.nmosState.senders[senderId]
-            flowId = sender.flow_id
-            deviceId = sender.device_id;
-            device = this.nmosState.devices[deviceId];
-            nodeId = device.node_id;
-            node = this.nmosState.nodes[nodeId];
-        }catch(e){
-            info.error = "Sender not available in NMOS";
+        sender = this.nmosState.senders[senderId];
+        device = sender ? this.nmosState.devices[sender.device_id] : null;
+        node = device ? this.nmosState.nodes[device.node_id] : null;
+        if(!sender || !device || !node){
+            // Say which part is missing: right after a registry restart nodes re-register
+            // resource by resource, so a sender can be known before its device or node.
+            info.error = !sender ? "Sender not available in NMOS" : !device ? "Device of sender not (yet) in NMOS" : "Node of sender not (yet) in NMOS";
             return info;
         }
+        flowId = sender.flow_id;
+        deviceId = sender.device_id;
+        nodeId = device.node_id;
 
         let transport = shortTransport(sender.transport);
         info.transport = transport;

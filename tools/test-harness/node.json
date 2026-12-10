@@ -1,0 +1,1 @@
+{"label":"test-node","http_port":9010,"events_ws_port":9011,"registry_address":"127.0.0.1","registration_port":8010,"how_many":2,"logging_level":0,"seed_id":"5b3c8a2e-1f4d-4c6b-9a7e-2d8f0c1b3e55"}

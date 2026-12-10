@@ -185,6 +185,11 @@ integratedRegistry.advertisementProbe = (port:number) => new Promise((resolve) =
 });
 // Follow registry state: e.g. "not_installed" falls back to static / mDNS registries.
 integratedRegistry.on("state", () => applyIntegratedRegistryTarget());
+// Registry (re)started and answering: re-subscribe immediately instead of waiting for back-off.
+integratedRegistry.on("ready", () => {
+    let ep = integratedRegistry.getLocalEndpoint();
+    nmosConnector.reconnectNow(ep.ip, ep.port);
+});
 integratedRegistry.start();
 applyIntegratedRegistryTarget();
 

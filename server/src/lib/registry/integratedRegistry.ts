@@ -361,6 +361,8 @@ export class IntegratedRegistry extends EventEmitter {
         let ep = this.getLocalEndpoint();
         this.status.queryUrl = `http://${ep.ip}:${ep.port}/x-nmos/query/`;
         this.healthFailures = 0;
+        // fresh process: counts from the previous one would be stale until the first probe
+        this.status.resources = { nodes: 0, devices: 0, senders: 0, receivers: 0 };
         this.status.advertised = null;
         this.advertisementMisses = 0;
         let gen = ++this.generation;

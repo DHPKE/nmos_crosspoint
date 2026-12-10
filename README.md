@@ -208,6 +208,13 @@ For both folders, `/ui` and `/server` you could also run `npm install` and `npm 
 
 In development mode it is extremely usefull for debugging as you can nearly live modify patch commands and the interpretation of NMOS data. under `http://<ip:port>/debug` you can see the full live updating crosspoint and NMOS data. Under `http://<ip:port>/log` there is lots of usefull data while making connections.
 
+## Developer docs
+
+Start here when picking the project up: [docs/dev/session-notes.md](docs/dev/session-notes.md)
+(architecture, settings, how to test, open items), [docs/dev/findings-cards.md](docs/dev/findings-cards.md)
+(every problem found and fixed, with evidence), [docs/dev/performance-plan.md](docs/dev/performance-plan.md)
+(roadmap to fast, snappy, reliable routing), [tools/test-harness](tools/test-harness) (real nmos-cpp tests).
+
 ## Tests
 
 ```shell

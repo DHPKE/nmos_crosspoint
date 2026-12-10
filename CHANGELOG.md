@@ -14,6 +14,8 @@
 - Watchdog re-advertises at most 3 times until the advertisement is seen again (no endless restarts without an mDNS responder), off with `NMOS_DNSSD=false`
 - Without the nmos-cpp binary the crosspoint falls back to static / mDNS registries
 - Fail-fast per salvo only for an unreachable receiver control (a slow sender device no longer fails the receiver device)
+- After a registry restart all subscriptions to the integrated registry reconnect immediately (500 ms retry instead of 1 → 10 s back-off); errors say whether a sender, its device or its node is missing; status counts reset on restart
+- Developer docs (`docs/dev`: findings cards, session notes, performance plan) and test harness (`tools/test-harness`)
 - Fix: `mdns.listen` setting was never applied
 - Connections are serialized per device (interleaved connections hung devices), different devices still in parallel; a device that stops answering fails the rest of its salvo immediately
 - Presets skip offline sources / destinations with a warning; absolute presets store online receivers only
