@@ -108,7 +108,9 @@ The registry is a child process of NMOS Crosspoint. Everything is set on the **S
 - **Registry resync**: after a reconnect (registry restart, network drop) the crosspoint compares the full state with what it had and removes devices that disappeared meanwhile. No ghost devices.
 - **Dead connection detection**: registry websockets are pinged every 10 s; half-open connections are dropped and re-subscribed (1 s → 10 s back-off).
 - Sender SDP / parameter fetches are retried once on network errors (devices are briefly busy e.g. while re-registering).
-- **No connection pile-up**: HTTP to devices uses no keep-alive and at most `maxConnectionsPerDevice` (4) parallel requests per device. With Node's default keep-alive, testing left 154 idle connections open to a single device until it stopped answering. Bursts of parallel activations also hung the nmos-cpp example node; whether the per-device limit fully prevents that is not verified yet.
+- **One connection per device at a time**: connections to the same device (IS-05 control host) run strictly one after another, different devices in parallel. This holds across salvos, presets, panels and concurrent operators. Interleaving several connections on one device hung the nmos-cpp example node in testing; serialized, 200 of 200 connections succeeded at about 12 ms each.
+- **Fail fast**: once a device does not answer during a salvo, its remaining connections in that salvo fail immediately ("device not responding") instead of each waiting for its own timeout.
+- **No connection pile-up**: HTTP to devices uses no keep-alive and at most `maxConnectionsPerDevice` (4) sockets per device. With Node's default keep-alive, testing left 154 idle connections open to a single device until it stopped answering.
 
 ## Just run it !
 
@@ -174,7 +176,7 @@ Optional values in `config/settings.json` under `nmos`:
 | `patchTimeout` | 10000 | ms per IS-05 PATCH (was a fixed 30 s) |
 | `manifestTimeout` | 5000 | ms for fetching a sender's SDP / transport parameters |
 | `verifyConnections` | true | read back the receiver's IS-05 `/active` after every PATCH |
-| `maxConnectionsPerDevice` | 4 | max. parallel HTTP requests to one device (no keep-alive) |
+| `maxConnectionsPerDevice` | 4 | max. HTTP sockets to one device (no keep-alive); connections are serialized per device regardless |
 
 ## How it works
 

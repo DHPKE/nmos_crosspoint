@@ -8,7 +8,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-const { CrosspointAbstraction, mapLimit } = require("../dist/lib/crosspointAbstraction");
+const { CrosspointAbstraction, mapLimit, KeyedSerialQueue } = require("../dist/lib/crosspointAbstraction");
 const { PresetManager } = require("../dist/lib/presets");
 const { RawPanelController, buildHwcText, displayText } = require("../dist/lib/rawPanel/rawPanelController");
 const { parseTrigger } = require("../dist/lib/rawPanel/rawPanelConnection");
@@ -51,6 +51,7 @@ function engine(state) {
     let x = Object.create(CrosspointAbstraction.prototype);
     x.crosspointState = state;
     x.settings = {};
+    x.deviceQueue = new KeyedSerialQueue(); // class field, normally set by the constructor
     return x;
 }
 
@@ -488,4 +489,56 @@ test("presets skip offline endpoints with a warning and don't store offline rece
         assert.ok(r.warnings.every((w) => /offline/.test(w)));
         assert.equal(pm.diff(p.id, state).entries[0].reason, "destination offline");
     });
+});
+
+// ---------------------------------------------------------------- per-device serialization
+
+test("KeyedSerialQueue: never overlaps per key, keys run in parallel, errors don't block", async () => {
+    const { KeyedSerialQueue } = require("../dist/lib/crosspointAbstraction");
+    let q = new KeyedSerialQueue();
+    let running = {}, peak = {}, order = [];
+    let task = (key, name, ms, fail = false) => q.run(key, async () => {
+        running[key] = (running[key] || 0) + 1; peak[key] = Math.max(peak[key] || 0, running[key]);
+        order.push(name + ">");
+        await new Promise((r) => setTimeout(r, ms));
+        running[key]--; order.push("<" + name);
+        if (fail) throw new Error("boom");
+        return name;
+    });
+    let t0 = Date.now();
+    let res = await Promise.allSettled([task("A", "a1", 40), task("A", "a2", 10, true), task("A", "a3", 10), task("B", "b1", 40)]);
+    assert.equal(peak.A, 1);
+    assert.equal(peak.B, 1);
+    assert.deepEqual(res.map((r) => r.status), ["fulfilled", "rejected", "fulfilled", "fulfilled"]);
+    assert.ok(order.indexOf("<a1") < order.indexOf("a2>") && order.indexOf("<a2") < order.indexOf("a3>"));
+    assert.ok(order.indexOf("b1>") < order.indexOf("<a1"), "other key runs in parallel");
+    assert.ok(Date.now() - t0 < 100);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(q.size, 0, "queue cleans up");
+});
+
+test("connections to one device are serialized and fail fast once it stops answering", async () => {
+    const { NmosRegistryConnector } = require("../dist/lib/nmosConnector");
+    let e = engine(makeState());
+    let saved = NmosRegistryConnector.instance;
+    NmosRegistryConnector.instance = { getDeviceQueueKey: () => "host:10.0.0.1:80" };
+    let inFlight = 0, peak = 0, calls = 0;
+    e.executeConnectionNow = async (src, dst) => {
+        calls++; inFlight++; peak = Math.max(peak, inFlight);
+        await new Promise((r) => setTimeout(r, 10));
+        inFlight--;
+        if (calls === 2) throw { src, dst, status: "failed", detail: { message: "Receiver Control unreachable." } };
+        return { src, dst, status: "ok" };
+    };
+    try {
+        let salvo = { dead: new Set() };
+        let dsts = Array.from({ length: 5 }, (_, i) => ({ id: "nmos_r" + i }));
+        let res = await Promise.allSettled(dsts.map((d) => e.executeConnection({ id: "nmos_s" }, d, undefined, salvo)));
+        assert.equal(peak, 1, "never two connections to the same device at once");
+        assert.equal(calls, 2, "after the device stopped answering, nothing else was sent to it");
+        assert.equal(res[0].status, "fulfilled");
+        assert.match(res[4].reason.detail.message, /not responding/);
+    } finally {
+        NmosRegistryConnector.instance = saved;
+    }
 });

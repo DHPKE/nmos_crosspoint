@@ -902,6 +902,25 @@ export class NmosRegistryConnector {
         }
     }
 
+    /**
+     * Key identifying the device (web server) behind a receiver for per-device serialization:
+     * host:port of its IS-05 control, else the device id. Several NMOS devices of one node
+     * share a web server and therefore a key.
+     */
+    getDeviceQueueKey(receiverId:string):string{
+        try{
+            let receiver = this.nmosState.receivers[receiverId];
+            let device = this.nmosState.devices[receiver.device_id];
+            let hrefs = this.connectionHrefs(device);
+            if(hrefs.length > 0){
+                return "host:" + new URL(hrefs[0].href).host;
+            }
+            return "device:" + receiver.device_id;
+        }catch(e){
+            return "";
+        }
+    }
+
     private connectionHrefs(device:any){
         // Every advertised IS-05 control, newest version first. Resources of a newer version
         // (e.g. MXL senders are v1.2-only) answer 409 on older API versions, so all versions are

@@ -38,14 +38,11 @@ const uiConfig = {
 
 
 // HTTP to NMOS devices and registries: no keep-alive, bounded sockets per host.
-// Node >= 19 keeps every connection alive by default. Bursts of parallel IS-05 requests then
-// leave dozens of idle connections open per device (154 to one node in testing), until the
-// device's small web server stops answering and routing times out. Embedded devices often
-// only allow a few connections.
-// maxSockets is per host, so it also limits parallel requests to one device: a salvo routes
-// many devices in parallel, but each device gets at most a few requests at a time (bursts of
-// parallel IS-05 activations hung the nmos-cpp example node for good in testing).
-// Configurable with settings.nmos.maxConnectionsPerDevice (default 4).
+// Node >= 19 keeps every connection alive by default; bursts of parallel requests then left
+// dozens of idle connections open per device (154 to one node in testing) until the device's
+// small web server stopped answering. maxSockets (per host) additionally protects small
+// embedded web servers from bursts; settings.nmos.maxConnectionsPerDevice (default 4).
+// (Connections themselves are serialized per device in CrosspointAbstraction.)
 function configureHttpAgents(perDevice:number){
     axios.defaults.httpAgent = new http.Agent({ keepAlive: false, maxSockets: perDevice });
     axios.defaults.httpsAgent = new https.Agent({ keepAlive: false, maxSockets: perDevice });

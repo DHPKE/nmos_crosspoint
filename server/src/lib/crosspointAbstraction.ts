@@ -28,6 +28,37 @@ export const FLOW_TYPE_FROM_CHAR: { [key: string]: string } = Object.fromEntries
     Object.entries(FLOW_TYPE_TO_CHAR).map(([k, v]) => [v, k])
 );
 
+/**
+ * Runs tasks one after another per key, different keys in parallel. Used to serialize IS-05
+ * connections per device: interleaving several connections on one device (sender lookup,
+ * constraints, PATCH, verify of different receivers mixed) hung the nmos-cpp example node in
+ * testing, while the same connections run one after another always worked. The queue is shared
+ * by all callers (UI, presets, panels), so concurrent operators are serialized per device too.
+ */
+export class KeyedSerialQueue {
+    private tails = new Map<string, Promise<any>>();
+    run<T>(key:string, fn:()=>Promise<T>):Promise<T>{
+        let prev = this.tails.get(key) || Promise.resolve();
+        let p = prev.catch(()=>{}).then(fn);
+        let tail = p.catch(()=>{});
+        this.tails.set(key, tail);
+        tail.then(()=>{
+            if(this.tails.get(key) === tail){
+                this.tails.delete(key);
+            }
+        });
+        return p;
+    }
+    get size(){
+        return this.tails.size;
+    }
+}
+
+export interface SalvoContext {
+    /** devices (queue keys) that did not answer during this salvo */
+    dead: Set<string>;
+}
+
 /** Promise.allSettled with a bounded number of tasks in flight. Results keep input order. */
 export async function mapLimit<T, R>(items:T[], limit:number, fn:(item:T)=>Promise<R>):Promise<PromiseSettledResult<R>[]>{
     let results:PromiseSettledResult<R>[] = new Array(items.length);
@@ -352,6 +383,7 @@ export async function mapLimit<T, R>(items:T[], limit:number, fn:(item:T)=>Promi
                 // not once per receiver, and the number of parallel IS-05 PATCHes is bounded so a
                 // large salvo does not flood the network or the devices.
                 let senderInfoCache = new Map<string, Promise<CrosspointConnectionSenderInfo>>();
+                let salvo:SalvoContext = { dead: new Set<string>() };
                 let limit = this.getConnectConcurrency();
                 let connectionResponses = [];
 
@@ -359,7 +391,7 @@ export async function mapLimit<T, R>(items:T[], limit:number, fn:(item:T)=>Promi
                 let disconnects = connections.filter((c)=>!c.src);
 
                 for(let group of [connects, disconnects]){
-                    let results = await mapLimit(group, limit, (c)=>this.executeConnection(c.src, c.dst, senderInfoCache));
+                    let results = await mapLimit(group, limit, (c)=>this.executeConnection(c.src, c.dst, senderInfoCache, salvo));
                     for(let r of results){
                         connectionResponses.push(r.status == "fulfilled" ? r.value : r.reason);
                     }
@@ -398,7 +430,45 @@ export async function mapLimit<T, R>(items:T[], limit:number, fn:(item:T)=>Promi
         return p;
     }
 
-    executeConnection(src:CrosspointFlow, dst:CrosspointFlow, senderInfoCache?:Map<string, Promise<CrosspointConnectionSenderInfo>>){
+    private deviceQueue = new KeyedSerialQueue();
+
+    /** Queue key of the device behind a receiver: its IS-05 control host, else its own id. */
+    private deviceKeyOf(dst:CrosspointFlow){
+        if(dst && dst.id && dst.id.startsWith("nmos_") && NmosRegistryConnector.instance){
+            let key = NmosRegistryConnector.instance.getDeviceQueueKey(dst.id.slice(5));
+            if(key){
+                return key;
+            }
+        }
+        return dst ? "flow:" + dst.id : "none";
+    }
+
+    /**
+     * Connect one receiver. Connections to the same device run strictly one after another
+     * (see KeyedSerialQueue); different devices in parallel. Within a salvo, once a device
+     * did not answer, its remaining connections fail immediately instead of each waiting for
+     * its own timeout.
+     */
+    executeConnection(src:CrosspointFlow, dst:CrosspointFlow, senderInfoCache?:Map<string, Promise<CrosspointConnectionSenderInfo>>, salvo?:SalvoContext){
+        let key = this.deviceKeyOf(dst);
+        let deadResult = () => ({src:src, dst:dst, status:"failed", detail:{message:"Device not responding (an earlier request to it in this salvo failed), skipped.", log:""}});
+        if(salvo && salvo.dead.has(key)){
+            return Promise.reject(deadResult());
+        }
+        return this.deviceQueue.run(key, () => {
+            if(salvo && salvo.dead.has(key)){
+                return Promise.reject(deadResult());
+            }
+            return this.executeConnectionNow(src, dst, senderInfoCache).catch((e:any) => {
+                if(salvo && e && e.detail && /Receiver Control unreachable|did not answer|timeout/i.test(e.detail.message || "")){
+                    salvo.dead.add(key);
+                }
+                throw e;
+            });
+        });
+    }
+
+    private executeConnectionNow(src:CrosspointFlow, dst:CrosspointFlow, senderInfoCache?:Map<string, Promise<CrosspointConnectionSenderInfo>>){
         return new Promise(async(resolve, reject) => {
             if(!dst){
                 let id = SyncLog.log("warning", "connect_crosspoint", "Connect command without destination.")
@@ -480,7 +550,8 @@ export async function mapLimit<T, R>(items:T[], limit:number, fn:(item:T)=>Promi
 
         if(src && dsts.length > 0){
             let cache = new Map<string, Promise<CrosspointConnectionSenderInfo>>();
-            mapLimit(dsts, this.getConnectConcurrency(), (dst)=>this.executeConnection(src, dst, cache)).then(()=>{}).catch(()=>{});
+            let salvo:SalvoContext = { dead: new Set<string>() };
+            mapLimit(dsts, this.getConnectConcurrency(), (dst)=>this.executeConnection(src, dst, cache, salvo)).then(()=>{}).catch(()=>{});
             for(let dst of dsts){
                 SyncLog.info("crosspoint","Executed reconnection on SDP Changed: " + src.id +" > "+dst.id);
             }
