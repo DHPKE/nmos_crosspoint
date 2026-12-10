@@ -20,7 +20,7 @@ Context for continuing NMOS Crosspoint work from any machine (state: 11 Dec 2026
 | `c692362` | Connections serialized per device, fail fast on dead devices |
 | `0e287b3` | Docker image verified stage by stage, cold-start DNS-SD fix, discoverability watchdog, .dockerignore |
 | `3ebe1fa` | Watchdog restart cap, fallback without registry binary, precise fail-fast |
-| (next) | Dev docs (cards, notes, plan), test harness, instant resubscribe after registry restart, precise "missing node/device" errors, status counts reset |
+| `892ed49` | Dev docs (cards, notes, plan), test harness, instant resubscribe after registry restart, precise "missing node/device" errors, status counts reset |
 
 ## Architecture in one screen
 
@@ -75,7 +75,7 @@ Key files: `server/src/lib/crosspointAbstraction.ts`, `nmosConnector.ts`, `prese
    `tools/test-harness/node.json` (fixed `seed_id`!).
 3. **Harness** (`tools/test-harness/`, see its README): `e2e.js` (route, verify on the node,
    presets, registry restart), `chaos.js` (registry SIGKILL, node loss / return),
-   `device-route.js` (repeated whole-device routes + node health), `by-transport.js`,
+   `device-route.js` (repeated whole-device routes + node health),
    `ws-direct.py` (IS-05 straight to the node, without the crosspoint).
 4. **Docker without Docker** (sandbox has no Docker Hub): debootstrap noble, install the
    Dockerfile's runtime packages, copy node + registry + app, run
