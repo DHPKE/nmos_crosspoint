@@ -119,6 +119,10 @@
         <div><span class="opacity-60">Registered</span><br />
           {registry.status.resources.nodes} nodes, {registry.status.resources.devices} devices,
           {registry.status.resources.senders} senders, {registry.status.resources.receivers} receivers</div>
+        <div><span class="opacity-60">Discoverable (mDNS)</span><br />
+          {#if registry.status.advertised === true}<span class="badge badge-success badge-sm">visible on the network</span>
+          {:else if registry.status.advertised === false}<span class="badge badge-warning badge-sm">not visible, re-advertising</span>
+          {:else}<span class="opacity-60">not checked</span>{/if}</div>
         <div><span class="opacity-60">Binary</span><br /><code>{registry.status.binary || "-"}</code></div>
       </div>
     {/if}

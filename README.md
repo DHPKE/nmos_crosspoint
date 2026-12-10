@@ -96,6 +96,7 @@ The registry is a child process of NMOS Crosspoint. Everything is set on the **S
 | Label, registration expiry, paging limit, logging level | | |
 
 - **Supervision**: the registry is health-checked every 5 s and restarted automatically (with back-off) when it exits or stops answering. It keeps a stable registry id across restarts. Its output is shown on the Settings page.
+- **Discoverability watchdog**: NMOS Crosspoint checks over mDNS that the registry's `_nmos-register._tcp` advertisement is really visible on the network (shown on the Settings page). nmos-cpp advertises only once at startup, so if the mDNS responder was not ready or restarted, the registry is restarted to advertise again (at most once a minute). In the Docker image the entrypoint also waits until Avahi is fully started before NMOS Crosspoint starts the registry.
 - **Direct connection**: the crosspoint connects to the integrated registry on its local address, never through DNS-SD discovery of itself.
 - Settings are stored in `state/registry.json`; `settings.json` → `integratedRegistry` only provides first-run defaults.
 - Without Docker, install nmos-cpp and set the path of `nmos-cpp-registry` on the Settings page (or `NMOS_REGISTRY_BINARY`). DNS-SD needs an mDNS responder (Avahi on Linux, Bonjour on macOS).

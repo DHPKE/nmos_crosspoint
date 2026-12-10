@@ -542,3 +542,46 @@ test("connections to one device are serialized and fail fast once it stops answe
         NmosRegistryConnector.instance = saved;
     }
 });
+
+test("integrated registry restarts once when its DNS-SD advertisement failed", async () => {
+    const { IntegratedRegistry } = require("../dist/lib/registry/integratedRegistry");
+    IntegratedRegistry.HEALTH_INTERVAL_MS = 200;
+    IntegratedRegistry.ADVERTISEMENT_RETRY_DELAY_MS = 100;
+    let old = process.cwd();
+    process.chdir(fs.mkdtempSync(path.join(os.tmpdir(), "xp-reg-")));
+    let reg = new IntegratedRegistry({ binary: path.join(__dirname, "fixtures", "fake-registry.js"), httpPort: await freePort(), label: "dnssd-fail-once" });
+    try {
+        reg.start();
+        await waitFor(() => reg.getStatus().restarts === 1 && reg.getStatus().state === "running");
+        await new Promise((r) => setTimeout(r, 600));
+        assert.equal(reg.getStatus().restarts, 1, "second start advertised fine: no further restarts");
+    } finally {
+        await reg.stop();
+        process.chdir(old);
+    }
+});
+
+test("advertisement watchdog: visible -> ok; missing twice -> one restart", async () => {
+    const { IntegratedRegistry } = require("../dist/lib/registry/integratedRegistry");
+    IntegratedRegistry.HEALTH_INTERVAL_MS = 200;
+    IntegratedRegistry.ADVERTISEMENT_RETRY_DELAY_MS = 50;
+    IntegratedRegistry.ADVERTISEMENT_CHECK_DELAY_MS = 100;
+    IntegratedRegistry.ADVERTISEMENT_RETRY_MS = 60000;
+    let old = process.cwd();
+    process.chdir(fs.mkdtempSync(path.join(os.tmpdir(), "xp-reg-")));
+    let reg = new IntegratedRegistry({ binary: path.join(__dirname, "fixtures", "fake-registry.js"), httpPort: await freePort() });
+    let visible = false, probes = 0;
+    reg.advertisementProbe = async (port) => { probes++; assert.equal(port, reg.getSettings().httpPort); return visible; };
+    try {
+        reg.start();
+        await waitFor(() => reg.getStatus().restarts === 1, 8000);
+        assert.ok(probes >= 2);
+        visible = true;
+        await waitFor(() => reg.getStatus().advertised === true, 8000);
+        await new Promise((r) => setTimeout(r, 400));
+        assert.equal(reg.getStatus().restarts, 1, "visible again: no further restarts");
+    } finally {
+        await reg.stop();
+        process.chdir(old);
+    }
+});

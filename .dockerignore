@@ -1,2 +1,9 @@
 .git
 .gitignore
+# host build output and dependencies must not leak into the Linux image
+# (macOS node_modules contain platform-specific binaries, e.g. esbuild / rollup)
+**/node_modules
+server/dist
+server/public
+server/state
+server/log

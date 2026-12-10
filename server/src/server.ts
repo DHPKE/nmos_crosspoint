@@ -155,6 +155,32 @@ function applyIntegratedRegistryTarget(){
 }
 applyIntegratedRegistryTarget();
 integratedRegistry.on("settingsChanged", () => applyIntegratedRegistryTarget());
+
+// mDNS check that devices can discover the integrated registry (see IntegratedRegistry).
+let advertisementWaiters: { port: number; resolve: (seen: boolean) => void }[] = [];
+MdnsService.registerHook((response:any) => {
+    for (let rec of [...(response.answers || []), ...(response.additionals || [])]) {
+        if (rec.type == "SRV" && /_nmos-register\._tcp/.test(rec.name) && rec.data) {
+            for (let w of advertisementWaiters.filter((w) => w.port == rec.data.port)) {
+                w.resolve(true);
+            }
+            advertisementWaiters = advertisementWaiters.filter((w) => w.port != rec.data.port);
+        }
+    }
+});
+integratedRegistry.advertisementProbe = (port:number) => new Promise((resolve) => {
+    let waiter = { port, resolve };
+    advertisementWaiters.push(waiter);
+    setTimeout(() => {
+        advertisementWaiters = advertisementWaiters.filter((w) => w !== waiter);
+        resolve(false);
+    }, 4000);
+    try {
+        MdnsService.query({ questions: [{ name: "_nmos-register._tcp.local", type: "PTR", class: "IN" }] });
+    } catch (e) {
+        resolve(false);
+    }
+});
 integratedRegistry.start();
 
 let shuttingDown = false;

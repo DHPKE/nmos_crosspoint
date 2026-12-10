@@ -72,8 +72,13 @@ export interface IntegratedRegistryStatus {
     advertisedAddress: string;
     ports: { http: number; queryWs: number };
     resources: { nodes: number; devices: number; senders: number; receivers: number };
+    /** DNS-SD advertisement seen on the network (mDNS), null = not checked (yet / not mDNS) */
+    advertised: boolean | null;
     log: string[];
 }
+
+/** Looks for this registry's _nmos-register._tcp advertisement on the network. */
+export type AdvertisementProbe = (port: number) => Promise<boolean>;
 
 const SETTINGS_FILE = "./state/registry.json";
 const GENERATED_CONFIG = "./state/nmos-registry-config.json";
@@ -235,12 +240,24 @@ export class IntegratedRegistry extends EventEmitter {
         advertisedAddress: "",
         ports: { http: 0, queryWs: 0 },
         resources: { nodes: 0, devices: 0, senders: 0, receivers: 0 },
+        advertised: null,
         log: [],
     };
+
+    /** Set by the server: mDNS check that the registry is really discoverable. */
+    public advertisementProbe: AdvertisementProbe | null = null;
+    private advertisementCheckTimer: NodeJS.Timeout | null = null;
+    private advertisementMisses = 0;
 
     /** Health probe interval and how many failed probes in a row trigger a restart. */
     static HEALTH_INTERVAL_MS = 5000;
     static HEALTH_FAILURES = 3;
+    /** Delay before restarting after a failed DNS-SD advertisement, and minimum interval. */
+    static ADVERTISEMENT_RETRY_DELAY_MS = 3000;
+    static ADVERTISEMENT_RETRY_MS = 60000;
+    /** First advertisement check after the registry is running, then the interval. */
+    static ADVERTISEMENT_CHECK_DELAY_MS = 5000;
+    static ADVERTISEMENT_CHECK_INTERVAL_MS = 60000;
 
     constructor(initial?: any) {
         super();
@@ -342,6 +359,8 @@ export class IntegratedRegistry extends EventEmitter {
         let ep = this.getLocalEndpoint();
         this.status.queryUrl = `http://${ep.ip}:${ep.port}/x-nmos/query/`;
         this.healthFailures = 0;
+        this.status.advertised = null;
+        this.advertisementMisses = 0;
         let gen = ++this.generation;
 
         let child: ChildProcess;
@@ -389,6 +408,14 @@ export class IntegratedRegistry extends EventEmitter {
 
     stop(): Promise<void> {
         this.stopping = true;
+        if (this.advertisementCheckTimer) {
+            clearTimeout(this.advertisementCheckTimer);
+            this.advertisementCheckTimer = null;
+        }
+        if (this.advertisementTimer) {
+            clearTimeout(this.advertisementTimer);
+            this.advertisementTimer = null;
+        }
         if (this.restartTimer) {
             clearTimeout(this.restartTimer);
             this.restartTimer = null;
@@ -501,6 +528,7 @@ export class IntegratedRegistry extends EventEmitter {
                 this.backoff = 1000;
                 this.setState("running", "Running.");
                 this.emit("ready");
+                this.scheduleAdvertisementCheck(IntegratedRegistry.ADVERTISEMENT_CHECK_DELAY_MS);
             } else {
                 this.scheduleSync();
             }
@@ -530,6 +558,9 @@ export class IntegratedRegistry extends EventEmitter {
         for (let l of lines) {
             if (!l.trim()) continue;
             this.logLines.push(l.length > 400 ? l.slice(0, 400) + "…" : l);
+            if (/DNSServiceRegister reported error/.test(l)) {
+                this.onAdvertisementFailed();
+            }
             if (/\b(severe|fatal|error)\b/i.test(l) && !/\b(info|more info|debug)\b:/i.test(l)) {
                 SyncLog.log("warning", "Registry", l.slice(0, 300), null);
             }
@@ -538,6 +569,79 @@ export class IntegratedRegistry extends EventEmitter {
             this.logLines.splice(0, this.logLines.length - 200);
         }
         this.scheduleSync();
+    }
+
+    private lastAdvertisementRestart = 0;
+    private advertisementTimer: NodeJS.Timeout | null = null;
+
+    /**
+     * nmos-cpp registers its DNS-SD advertisement once at startup and does not retry. If the
+     * mDNS responder (avahi) was not ready or restarted, devices can no longer discover the
+     * registry. Restart the registry once to advertise again (at most once a minute).
+     */
+    private onAdvertisementFailed() {
+        if (this.advertisementTimer || this.stopping) {
+            return;
+        }
+        if (Date.now() - this.lastAdvertisementRestart < IntegratedRegistry.ADVERTISEMENT_RETRY_MS) {
+            return;
+        }
+        this.advertisementTimer = setTimeout(() => {
+            this.advertisementTimer = null;
+            this.lastAdvertisementRestart = Date.now();
+            SyncLog.log("warning", "Registry", "DNS-SD advertisement of the integrated registry failed, restarting it to advertise again.", null);
+            this.restart("DNS-SD advertisement failed");
+        }, IntegratedRegistry.ADVERTISEMENT_RETRY_DELAY_MS);
+    }
+
+    private scheduleAdvertisementCheck(delay: number) {
+        if (this.advertisementCheckTimer) {
+            clearTimeout(this.advertisementCheckTimer);
+        }
+        if (!this.advertisementProbe || this.settings.domain !== "local") {
+            this.status.advertised = null; // unicast DNS-SD or no probe: not checkable here
+            return;
+        }
+        this.advertisementCheckTimer = setTimeout(() => this.checkAdvertisement(), delay);
+    }
+
+    /**
+     * End-to-end check that devices can discover the registry: query mDNS for its
+     * _nmos-register._tcp service. Two misses in a row restart the registry (rate limited),
+     * which makes it advertise again (e.g. after avahi restarted or was not ready).
+     */
+    private async checkAdvertisement() {
+        this.advertisementCheckTimer = null;
+        if (!this.child || this.stopping || !this.advertisementProbe) {
+            return;
+        }
+        let seen = false;
+        try {
+            seen = await this.advertisementProbe(this.settings.httpPort);
+        } catch (e) {
+            seen = false;
+        }
+        if (!this.child || this.stopping) {
+            return;
+        }
+        if (seen) {
+            this.advertisementMisses = 0;
+            if (this.status.advertised !== true) {
+                this.status.advertised = true;
+                this.scheduleSync();
+            }
+        } else {
+            this.advertisementMisses++;
+            this.status.advertised = false;
+            this.scheduleSync();
+            if (this.advertisementMisses >= 2) {
+                this.advertisementMisses = 0;
+                SyncLog.log("warning", "Registry", "Integrated registry is not visible via mDNS (_nmos-register._tcp).", null);
+                this.onAdvertisementFailed();
+            }
+        }
+        // a miss is re-checked soon, a hit only once a minute
+        this.scheduleAdvertisementCheck(seen ? IntegratedRegistry.ADVERTISEMENT_CHECK_INTERVAL_MS : IntegratedRegistry.ADVERTISEMENT_CHECK_DELAY_MS);
     }
 
     private lastErrorHint(): string {

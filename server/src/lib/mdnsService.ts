@@ -8,7 +8,7 @@ export class MdnsService {
         MdnsService.instance = this;
 
         let ip = "0.0.0.0";
-        if(settings.hasOwnProperty("mdns") && settings.hasOwnProperty("listen")){
+        if(settings.hasOwnProperty("mdns") && settings.mdns && settings.mdns.hasOwnProperty("listen")){
             ip = settings.mdns.listen;
         }
         this.mdns = mdnsApi({

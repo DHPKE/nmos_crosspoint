@@ -9,6 +9,9 @@
 - Fix: every websocket event started another endless 2 s connection-state loop
 - Fix: server crashed on registry data when the topology module was disabled; uncaught errors are logged instead of killing the server (and the registry)
 - Device HTTP: no keep-alive (connections piled up per device), max. 4 sockets per device (`nmos.maxConnectionsPerDevice`), one retry for SDP / parameter fetches
+- Integrated registry DNS-SD: entrypoint waits for Avahi "Server startup complete" (a registration before that was silently lost, so devices could not discover the registry after a cold start), mDNS discoverability watchdog re-advertises when the advertisement is missing or failed, shown on the Settings page
+- Docker: `.dockerignore` excludes host `node_modules` / build output (macOS binaries broke the Linux image build), entrypoint uses absolute daemon paths
+- Fix: `mdns.listen` setting was never applied
 - Connections are serialized per device (interleaved connections hung devices), different devices still in parallel; a device that stops answering fails the rest of its salvo immediately
 - Presets skip offline sources / destinations with a warning; absolute presets store online receivers only
 - `NMOS_STATIC_REGISTRIES` environment variable overrides `staticNmosRegistries`
