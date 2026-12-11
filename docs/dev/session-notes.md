@@ -21,6 +21,8 @@ Context for continuing NMOS Crosspoint work from any machine (state: 11 Dec 2026
 | `0e287b3` | Docker image verified stage by stage, cold-start DNS-SD fix, discoverability watchdog, .dockerignore |
 | `3ebe1fa` | Watchdog restart cap, fallback without registry binary, precise fail-fast |
 | `892ed49` | Dev docs (cards, notes, plan), test harness, instant resubscribe after registry restart, precise "missing node/device" errors, status counts reset |
+| `4e0bfe8` | Session notes corrections; branch fast-forwarded into `master` |
+| (merge) | Upstream 3dmedium/master (8 commits): Node 24, Express 5, Svelte 5, TS 6, per-leg IS-05 params, enable/disable senders + receivers; request-storm fix (#16); nav + TAKE fixes (F-24..F-26) |
 
 ## Architecture in one screen
 
@@ -95,7 +97,8 @@ Key files: `server/src/lib/crosspointAbstraction.ts`, `nmosConnector.ts`, `prese
 ## Open items
 - [ ] Real `docker build` on a machine with Docker (stages verified separately only)
 - [ ] Report the example-node deadlocks to sony/nmos-cpp (F-01 concurrent activations, F-21 activation during re-registration)
-- [ ] PR: target `dhpke/add-preset-functionality` or `master`?
+- [x] Merged into `master`; upstream 3dmedium fixes merged (branch `dhpke/add-preset-functionality` superseded: its own preset commit is not used)
+- [ ] Upstream issue #16 branch: compare with our F-25 fix once they merge it
 - [ ] Existing installs: devices pointed at the old registry 10.1.1.201 must use the crosspoint IP:8010 (or mDNS)
 - [ ] Performance plan, see [performance-plan.md](performance-plan.md)
 

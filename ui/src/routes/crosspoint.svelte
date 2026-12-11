@@ -1219,12 +1219,13 @@
     </div>
 
     <!-- Preset Controls Bottom Bar -->
-    <div class="snapshot-controls" style="position: fixed; bottom: 0; left: 0; right: 0; z-index: 10; background-color: hsl(var(--b2)); padding: 1rem; display: flex; justify-content: center; gap: 1rem; box-shadow: 0 -2px 10px rgba(0,0,0,0.1);">
-      <button on:click={openSaveSnapshotDialog} class="btn btn-primary gap-2">
+    <!-- pointer-events: the bar spans the full width (also under the menu with TAKE); only its buttons take clicks -->
+    <div class="snapshot-controls" style="position: fixed; bottom: 0; left: 0; right: 0; z-index: 10; background-color: hsl(var(--b2)); padding: 1rem; display: flex; justify-content: center; gap: 1rem; box-shadow: 0 -2px 10px rgba(0,0,0,0.1); pointer-events: none;">
+      <button on:click={openSaveSnapshotDialog} class="btn btn-primary gap-2" style="pointer-events: auto;">
         <Icon src={Camera} size="20"></Icon>
         <span>Save Preset</span>
       </button>
-      <button on:click={openRecallDialog} class="btn btn-primary gap-2">
+      <button on:click={openRecallDialog} class="btn btn-primary gap-2" style="pointer-events: auto;">
         <Icon src={ArrowUturnLeft} size="20"></Icon>
         <span>Recall Preset</span>
       </button>

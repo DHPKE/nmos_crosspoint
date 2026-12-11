@@ -174,14 +174,22 @@
     }
 
     function set_url(url:string){
-        window.history.replaceState(null, document.title, url);
+        if(url != window.location.pathname){
+            // pushState: browser back / forward walk through the pages
+            window.history.pushState(null, document.title, url);
+        }
         current_url = url;
+    }
 
+    function onPopState(){
+        current_url = window.location.pathname;
     }
 
     
 
 </script>
+
+<svelte:window on:popstate={onPopState} />
 
 
 <div class="browser-layout">
@@ -242,7 +250,7 @@
             {/if}
             <li>
 
-              <a class={ ( checkCurrentUrl(current_url,route.link) ? "active" : "")} on:click={set_url(route.link)}>
+              <a class={ ( checkCurrentUrl(current_url,route.link) ? "active" : "")} href={route.link} on:click|preventDefault={() => set_url(route.link)}>
                 <Icon src={route.icon} />
                 <span>{route.label}</span>
               </a>

@@ -2,6 +2,10 @@
 
 
 ### Version 2.1.0 ( no release yet )
+- Merged upstream 3dmedium/nmos_crosspoint (Node 24, Express 5, Svelte 5, TypeScript 6, explicit IS-05 transport params per leg from the SDP, enable / disable of senders and receivers, log fixes, router-free navigation)
+- Fix: SDP / active request storm (upstream issue #16): only changed resources are fetched, debounced, with timeouts
+- Fix: enabling / disabling a ST 2022-7 sender only switched the first leg
+- Fix: menu links, browser back / forward; Save / Recall Preset bar blocked the TAKE button
 - Integrated NMOS registry: nmos-cpp built into the Docker image, started / health-checked / restarted by NMOS Crosspoint, configured on the Settings page (ports, bind and advertised addresses, DNS-SD domain and priority, label, expiry, logging), crosspoint connected directly and exclusively by default
 - Settings page rewritten: integrated registry configuration and status, registry connection overview
 - Routing: IS-05 `/active` read-back verification with one retry, websocket / MQTT / MXL transports (sender transport params mapped via receiver constraints), IS-05 v1.2 support with version fallback, transport aware device routing, disconnect of non-RTP receivers fixed

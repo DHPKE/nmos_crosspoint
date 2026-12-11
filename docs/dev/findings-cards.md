@@ -91,8 +91,40 @@ Test environment for all "verified" lines: integrated nmos-cpp registry + nmos-c
 - **Assessment**: deadlock inside the example node between its registration thread and activations
   (same class as F-01). The crosspoint behaves correctly: the hung receiver is reported as
   "Receiver Control unreachable", the rest of the salvo fails fast.
+- **Also seen** after the upstream merge (11 Dec): a node freshly (re)started by `chaos.js`
+  hung when routed ~3 s after it registered. Routes to a node that had settled for 20+ s were
+  20/20 in every run, so the merge did not make it worse; the trigger is "routing while the node
+  is (re-)registering", not a registry restart as such.
 - **Next**: report upstream together with F-01; test against real devices; consider a short
   "settling" delay per device while its resources are still being re-registered (plan P6).
+
+### F-24 · Upstream merge: explicit transport params per leg · ported, fixed on the way
+- Upstream (3dmedium, 8 commits, Dec 2026) sends `multicast_ip`, `destination_port`,
+  `source_ip` per leg from the sender SDP (strict receivers such as Merging Anubis) and disables
+  receiver legs the SDP has no media for. Kept, with fixes: unicast destinations are not sent as
+  `multicast_ip`; if the SDP can not be parsed the old `interface_ip: "auto"` is used instead of
+  disabling every leg; `requested_time: null` dropped for immediate activations.
+- `enableFlow` upstream always used 1 leg (`legCount` never assigned) -> 2nd leg of ST 2022-7
+  senders never switched; `rtp_enabled` only sent to RTP senders.
+- Verified from the UI: crosspoint cell + TAKE -> node `/active` has both legs with group and
+  source from the SDP.
+
+### F-25 · SDP / active request storm (upstream issue #16) · fixed
+- Every registry grain re-fetched SDP (twice) and `/active` for every sender in it, even when
+  nothing changed (resync after reconnect, re-sends). With many senders this pegs the CPU and
+  makes the HTTP server unreachable (upstream issue #16, their fix not merged there yet).
+- **Fix**: fetches only for resources that are new, changed (any diff incl. version: a new SDP
+  bumps the sender version) or removed; one debounced fetch per resource and kind; timeouts on
+  SDP, `/active` and channel-mapping requests. Upstream's first-SDP crash
+  (`_RAWSDP` of undefined) fixed too.
+- **Test**: unit test "identical registry grains do not refetch".
+
+### F-26 · Menu links navigated while drawing; preset bar blocked TAKE · fixed
+- Upstream's router-free menu had `on:click={set_url(link)}` (called during render, not on
+  click); now a real link with pushState, browser back / forward work, open in new tab works.
+- The Save / Recall Preset bar (commit `fc7880a`, already on master) spans the full width over
+  the menu column and swallowed clicks on TAKE. The bar now only catches clicks on its buttons.
+- **Test**: headless Chromium click-through (navigation, back, cell select, TAKE -> node).
 
 ---
 
